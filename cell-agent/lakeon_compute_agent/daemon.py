@@ -1,0 +1,1155 @@
+"""Formal native service entrypoint; manifest paths are operator owned, never RPC."""
+import argparse
+from dataclasses import asdict, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import time
+import threading
+import uuid
+
+from .cgroup_driver import (CELL_SLICE, REQUIRED_CONTROLLERS, CgroupDriver)
+from .journal import AgentJournal
+from .model import AllocationSpec, ComputeIdentity, HostIdentity, canonical, identifier
+from .neon import NeonLaunch, configure, READINESS_SQL, NeonError
+from .policy import approved_capacity
+from .protocol import AgentProtocol, CommandGate, ProtocolError, _object
+from .resources import ResourceLimits, cell_limits, parse_cpu_set
+from .runtime import Catalog, ProcessLock, Reconciliation, atomic_private_json
+from .sandbox import Sandbox, no_new_privileges
+from .supervisor import execution_digest
+from .systemd_driver import SystemdDriver, NativeHost
+from .tls_server import AgentHTTPServer, PeerPolicy, server_context
+
+# D1 runs cell-agent as the container's only privileged process; D3 keeps the
+# host-level systemd driver for nodes that cannot delegate cgroup v2.
+DRIVERS = ('cgroup', 'systemd')
+# Endpoint-scoped coordination is striped so a slow start never blocks another
+# slot, and the stripe table stays bounded for a long-lived cell.
+LOCK_STRIPES = 256
+
+
+def trusted_json(path):
+    path=Path(path)
+    for ancestor in (path,*path.parents):
+        info=ancestor.lstat()
+        if ancestor.is_symlink() or info.st_uid!=0 or stat.S_IMODE(info.st_mode)&0o022:
+            raise RuntimeError('MANIFEST_PATH_UNTRUSTED')
+    return json.loads(path.read_text(),object_pairs_hook=_object)
+
+
+def clock_healthy():
+    try:
+        result=subprocess.run(['timedatectl','show','--property=NTPSynchronized','--value'],
+                              capture_output=True,text=True,timeout=2)
+        return result.returncode==0 and result.stdout.strip()=='yes'
+    except (OSError,subprocess.TimeoutExpired): return False
+
+
+def cpu_placement(root=Path('/sys/fs/cgroup')):
+    """Observe both partition ancestors and the active host/Kubernetes workload groups."""
+    partitions={}
+    for name in ('lakeon.slice','lakeon.slice/lakeon-compute.slice'):
+        group=root/name
+        partition=group/'cpuset.cpus.partition'
+        exclusive=group/'cpuset.cpus.exclusive.effective'
+        partitions[name]=dict(state=partition.read_text().strip() if partition.exists() else '',
+                              exclusive=exclusive.read_text().strip() if exclusive.exists() else '')
+    peers={}
+    for name in ('system.slice','user.slice','init.scope','reserved.slice','kubepods.slice','kubepods'):
+        group=root/name
+        if group.exists(): peers[name]=(group/'cpuset.cpus.effective').read_text().strip()
+    return dict(partitions=partitions,peers=peers)
+
+
+def approved_placement(approved,compute_class,numeric):
+    from .resources import parse_cpu_set
+    cpus=set(approved)
+    if len(cpus)!=7 or len(approved)!=7 or any(type(cpu) is not int for cpu in cpus): return False
+    if set(numeric['allowed_cpus'])!=cpus: return False
+    placement=numeric['cpu_placement']
+    if 'system.slice' not in placement['peers']: return False
+    if any(parse_cpu_set(value)&cpus for value in placement['peers'].values()): return False
+    if compute_class=='guaranteed':
+        for name in ('lakeon.slice','lakeon.slice/lakeon-compute.slice'):
+            partition=placement['partitions'][name]
+            if partition['state'] not in ('root','isolated') or not partition['exclusive']: return False
+            if parse_cpu_set(partition['exclusive'])!=cpus: return False
+    return True
+
+
+def resources(work_root,parent=None,cgroup_root=None):
+    memory={}
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        key,value=line.split(':',1)
+        if key in ('MemTotal','MemAvailable'): memory[key]=int(value.split()[0])*1024
+    psi={}
+    for name in ('cpu','memory','io'):
+        psi[name]={}
+        for line in Path('/proc/pressure/'+name).read_text().splitlines():
+            parts=line.split()
+            psi[name][parts[0]]={k:float(v) for k,v in (p.split('=') for p in parts[1:])}
+    disk=os.statvfs(work_root)
+    parent=Path(parent) if parent is not None else Path('/sys/fs/cgroup/lakeon.slice/lakeon-compute.slice')
+    def read(name):
+        path=parent/name
+        return path.read_text().strip() if path.exists() else ''
+    limits={name:read(name) for name in
+            ('cpu.max','cpuset.cpus.effective','memory.high','memory.max','memory.current','memory.events')}
+    quota,period=(limits['cpu.max'] or 'max 100000').split()
+    def number(value):
+        return int(value) if value.isdigit() else 0
+    numeric=dict(cpu_quota_us=None if quota=='max' else int(quota),cpu_period_us=int(period),
+                 allowed_cpus=sorted(parse_cpu_set(limits['cpuset.cpus.effective'])) if limits['cpuset.cpus.effective'] else [],
+                 cpu_placement=cpu_placement(Path(cgroup_root) if cgroup_root else Path('/sys/fs/cgroup')),
+                 memory_high_bytes=None if limits['memory.high'] in ('max','') else int(limits['memory.high']),
+                 memory_max_bytes=None if limits['memory.max'] in ('max','') else int(limits['memory.max']),
+                 memory_current_bytes=number(limits['memory.current']),
+                 memory_events={key:int(value) for key,value in
+                                (line.split() for line in limits['memory.events'].splitlines() if len(line.split())==2)})
+    return dict(observed_at_ms=int(time.time()*1000),cpu_count=os.cpu_count(),memory=memory,psi=psi,
+                disk_available_bytes=disk.f_bavail*disk.f_frsize,parent=limits,parent_numeric=numeric)
+
+
+class RuntimeDriver:
+    def __init__(self,driver,catalog,sandbox):
+        self.driver,self.catalog,self.sandbox=driver,catalog,sandbox
+        self.registered_host=driver.registered_host
+        self.pressure_safe=lambda:False
+    def start(self,unit,admission_check):
+        descriptor=self.catalog.get(unit.identity.allocation_id)
+        if descriptor['state']!='PREPARED':
+            raise ProtocolError('ALLOCATION_PREPARATION_INCOMPLETE')
+        # A prepared descriptor outlives the agent that prepared it: after a
+        # restart or a hot reload the endpoint's network namespace is no longer
+        # in this mount namespace. Rebuild the fabric before launching.
+        self.sandbox.ensure_namespace(unit.identity,descriptor['slot'],descriptor['pg_port'])
+        # Clean stale unix socket/lock files if the cgroup has no live process.
+        if self.driver.inspect(unit) is None:
+            work_dir=Path(unit.working_directory)
+            for stale in (*(work_dir/'socket').glob('.s.PGSQL.*'), work_dir/'pgdata'/'postmaster.pid'):
+                try:
+                    if stale.exists() and not stale.is_symlink(): stale.unlink()
+                except OSError: pass
+        def authorize():
+            admission_check()
+            if not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
+        return self.driver.start(unit,authorize)
+    def inspect(self,unit):
+        receipt=self.driver.inspect(unit)
+        if receipt is not None:
+            observed=self.driver.network_namespace(unit)
+            if observed!=unit.network_namespace: raise RuntimeError('NETWORK_NAMESPACE_READBACK_MISMATCH')
+        return receipt
+    def stop(self,unit):
+        proof=self.driver.stop(unit)
+        descriptor=self.catalog.get(unit.identity.allocation_id)
+        if descriptor['allocation']['identity'] != asdict(unit.identity):
+            raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+        # An older daemon could already have released the slot before journaling
+        # its proof. Its committed STOPPED certifies cleanup. Never touch that
+        # slot's directory again: another allocation may now own it.
+        if descriptor['state'] != 'STOPPED':
+            self.sandbox.cleanup(unit.identity,descriptor['slot'])
+            import shutil
+            work=Path(unit.working_directory).parent
+            if work.is_symlink(): raise RuntimeError('WORK_PATH_UNSAFE')
+            if work.exists(): shutil.rmtree(work)
+            Catalog.sync(work.parent)
+        proof=dict(proof)
+        proof['evidence_digest']=hashlib.sha256(canonical(dict(process=proof['evidence_digest'],
+             identity=asdict(unit.identity),network=self.sandbox.names(unit.identity,descriptor['slot']),network_removed=True)).encode()).hexdigest()
+        return proof
+
+
+class MontonicClockProbe:
+    """D1 clock gate.
+
+    A cell container shares the node kernel, so NTP is a node property the
+    operator asserts in the manifest; `timedatectl` does not exist without
+    systemd. What we can still prove locally is that the wall clock has not
+    jumped away from CLOCK_MONOTONIC while we have been running.
+    """
+    MAX_DRIFT_SECONDS=5
+    def __init__(self,asserted):
+        self.asserted=asserted is True
+        self.reference=None
+    def __call__(self):
+        if not self.asserted: return False
+        wall,monotonic=time.time(),time.monotonic()
+        if self.reference is None:
+            self.reference=(wall,monotonic)
+            return True
+        wall0,monotonic0=self.reference
+        return abs((wall-wall0)-(monotonic-monotonic0))<=self.MAX_DRIFT_SECONDS
+
+
+class _NullLock:
+    """Placeholder for an operation that needs no membership fence."""
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+
+
+def driver_name(manifest):
+    """D1 (`cgroup`) inside a cell container, D3 (`systemd`) on a native host."""
+    name=manifest.get('driver') or os.environ.get('CELL_DRIVER') or 'systemd'
+    if name not in DRIVERS: raise RuntimeError('CELL_DRIVER_UNSUPPORTED')
+    return name
+
+
+class NativeProtocol(AgentProtocol):
+    def __init__(self,manifest,journal,catalog,sandbox,locks):
+        self.manifest,self.catalog,self.sandbox=manifest,catalog,sandbox
+        self.reconciliation=None
+        self.driver_name=driver_name(manifest)
+        driver=RuntimeDriver(self._build_driver(manifest,journal.host,locks),catalog,sandbox)
+        driver.pressure_safe=self.pressure_safe
+        # Endpoint-scoped work takes a stripe; only the set of live allocations
+        # takes the membership lock, so a slow start or basebackup cannot stall
+        # reconcile() or another slot's preparation.
+        self.draining=False
+        self.manifest_path=''
+        self.pg_launch=manifest.get('pg_launch','compute_ctl')
+        if self.pg_launch not in ('compute_ctl','postgres'):
+            raise RuntimeError('PG_LAUNCH_UNSUPPORTED')
+        self.membership_lock=threading.RLock()
+        self.endpoint_locks=[threading.RLock() for _ in range(LOCK_STRIPES)]
+        # A8: telemetry is sampled by its own loop so a slow read can never sit
+        # in front of a lifecycle decision.
+        self.sampler=None
+        if self.driver_name=='cgroup':
+            from .cell_sampler import Sampler
+            self.sampler=Sampler(root=manifest.get('cgroup_root','/sys/fs/cgroup'),
+                                 interval=float(manifest.get('sample_interval_seconds',1.0))).start()
+        self.clock_probe=(MontonicClockProbe(manifest.get('clock_trusted'))
+                          if self.driver_name=='cgroup' else clock_healthy)
+        gate=CommandGate(journal.host,lambda:int(time.time()*1000),self.clock_probe,
+                         lambda:self.reconciliation is not None and self.reconciliation.healthy())
+        super().__init__(journal,driver,locks,self.resolve,gate,self.readiness,self.pressure_safe)
+        self.reconciliation=Reconciliation(journal.host,self.session_id,self.inventory,gate.now_ms)
+        # Replay the second commit if the daemon died after the proof was
+        # journaled. Only exact proved identities may release their live slot.
+        for row in catalog.inventory()['allocations']:
+            key = row['identity']['allocation_id']
+            receipt = journal.inspect(key)
+            if receipt and receipt['state'] == 'STOPPED':
+                if row['identity'] != receipt['identity']:
+                    raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+                catalog.transition(key, 'STOPPED')
+    @staticmethod
+    def _build_driver(manifest,host,locks):
+        if driver_name(manifest)!='cgroup':
+            return SystemdDriver(host,locks)
+        from .resources import absolute_path
+        return CgroupDriver(host,locks,root=absolute_path(manifest.get('cgroup_root','/sys/fs/cgroup')))
+    def _server_settings(self,descriptor):
+        """Startup settings for direct-postgres mode.
+
+        The readiness check verifies the endpoint's identity through the neon.*
+        GUCs. Without the neon extension those are still settable: PostgreSQL
+        accepts any two-part name as a custom placeholder, so passing them on
+        the command line keeps the same readiness SQL and the same identity
+        verification as a Neon-launched endpoint.
+        """
+        settings=[tuple(pair) for pair in descriptor.get('server_settings',())]
+        if self.pg_launch=='postgres':
+            allocation=descriptor['allocation']
+            taken={name for name,_ in settings}
+            for name,value in (('neon.tenant_id',allocation['neon_tenant_id']),
+                               ('neon.timeline_id',allocation['neon_timeline_id'])):
+                if name not in taken:
+                    settings.append((name,value))
+        return tuple(settings)
+
+    def runtime_path(self,digest_value=None):
+        """Directory of the read-only PostgreSQL runtime an endpoint runs on.
+
+        The manifest maps each immutable runtime digest to a bundle path; the
+        bundle is what bwrap binds at /opt/neon, so switching an endpoint to
+        another PostgreSQL version changes only this lookup.
+        """
+        from .resources import absolute_path
+        runtimes=self.manifest.get('runtimes') or {}
+        if digest_value:
+            bundle=runtimes.get(digest_value)
+            if not isinstance(bundle,str):
+                raise ProtocolError('RUNTIME_BUNDLE_UNKNOWN',409)
+            return absolute_path(bundle)
+        return self.manifest['runtime_artifacts']
+
+    def endpoint_lock(self,allocation_id):
+        digest=hashlib.sha256(allocation_id.encode()).digest()
+        return self.endpoint_locks[int.from_bytes(digest[:2],'big')%len(self.endpoint_locks)]
+    def execute(self,action,allocation_id,body,peer_check=None):
+        # Preparation and the exact stop of one endpoint exclude each other, but
+        # never any other slot: a slow start must not stall reconcile().
+        if action=='START' and self.draining:
+            raise ProtocolError('CELL_DRAINING',409)
+        with self.endpoint_lock(allocation_id):
+            with self.membership_lock if action=='STOP' else _NullLock():
+                def authorize():
+                    if peer_check is not None: peer_check()
+                    if action in ('START','READY') and not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
+                result = super().execute(action,allocation_id,body,authorize)
+                if action == 'START':
+                    # A5: pin which PG runtime this endpoint now runs on, so a
+                    # re-exec can tell and a later wake can switch it lazily.
+                    digest_value=self.catalog.get(allocation_id).get('runtime_digest')
+                    if isinstance(digest_value,str) and digest_value:
+                        self.journal.record_runtime(
+                            ComputeIdentity(**result['identity']), digest_value)
+                if action == 'STOP':
+                    # Fully durable proof precedes the live-slot index update. A
+                    # retry after either commit returns the same journal receipt.
+                    self.catalog.transition(allocation_id, 'STOPPED')
+                return result
+    def resource_snapshot(self):
+        if self.driver_name=='cgroup':
+            # The cell's own budget, not a 7-CPU host partition (A1). In a Pod
+            # the budget is the container's memory.max; on a bare host there is
+            # no such ceiling and the cell enforces its own per-endpoint limits,
+            # so the meaningful test is that cell.slice exists AND has cpu,
+            # memory and pids delegated to its children - i.e. that every limit
+            # the agent writes below will actually be enforced by the kernel.
+            root=Path(self.manifest.get('cgroup_root','/sys/fs/cgroup'))
+            observed=resources(self.manifest['work_root'],parent=root,cgroup_root=root)
+            slice_path=root/CELL_SLICE
+            delegated=set()
+            if slice_path.is_dir():
+                try:
+                    delegated=set((slice_path/'cgroup.subtree_control').read_text().split())
+                except OSError:
+                    delegated=set()
+            observed['parent_numeric']['placement_safe']=(
+                set(REQUIRED_CONTROLLERS)<=delegated
+                and int(observed['parent_numeric']['memory_max_bytes'] or 0)>=0)
+            observed['cell_slice']=dict(path=str(slice_path),delegated=sorted(delegated))
+            return observed
+        observed=resources(self.manifest['work_root'])
+        numeric=observed['parent_numeric']
+        numeric['placement_safe']=approved_placement(self.manifest['compute_cpus'],self.journal.host.compute_class,numeric)
+        return observed
+    def pressure_safe(self):
+        try:
+            observed=self.resource_snapshot()
+            return (observed['parent_numeric']['placement_safe'] and observed['memory']['MemAvailable']>=512*1024**2
+                    and observed['disk_available_bytes']>=self.manifest['minimum_free_disk_bytes']
+                    and observed['psi']['memory'].get('full',{}).get('avg10',100)<10)
+        except Exception: return False
+    def reconcile(self,request,peer_check):
+        with self.membership_lock:
+            peer_check()
+            if not self.gate.clock_healthy(): raise ProtocolError('HOST_CLOCK_UNHEALTHY')
+            return self.reconciliation.accept(request)
+    def inventory(self):
+        with self.membership_lock:
+            return self._inventory()
+    def _inventory(self):
+        inventory=self.catalog.inventory()
+        journal_snapshot=self.journal.live_snapshot()
+        records={r['identity']['allocation_id']:r for r in journal_snapshot['allocations']}
+        known={row['identity']['allocation_id'] for row in inventory['allocations']}
+        for key, record in records.items():
+            if key in known:
+                continue
+            descriptor = self.catalog.get(key)
+            if (record['state'] != 'REVOKED' or descriptor['state'] != 'STOPPED'
+                    or descriptor['allocation']['identity'] != record['identity']):
+                raise ProtocolError('UNKNOWN_LOCAL_ALLOCATION')
+            # Legacy split commit. Reconcile its exact revocation into the new
+            # session so the authority can fetch a fresh session-bound STOP.
+            inventory['allocations'].append(dict(identity=record['identity'], state='REVOKED'))
+        if os.uname().sysname=='Linux':
+            expected_units=set()
+            expected_namespaces=set()
+            for row in inventory['allocations']:
+                descriptor=self.catalog.get(row['identity']['allocation_id'])
+                expected_units.add(self.unit(descriptor).unit_name)
+                expected_namespaces.add(self.sandbox.names(ComputeIdentity(**row['identity']),descriptor['slot'])[0])
+            cgroups=Path('/sys/fs/cgroup/lakeon.slice/lakeon-compute.slice')
+            if cgroups.exists() and any(path.name not in expected_units for path in cgroups.glob('lakeon-compute-*.service')):
+                raise ProtocolError('UNKNOWN_LOCAL_CGROUP')
+            names={line.split()[0] for line in self.sandbox.host.run(['ip','netns','list']).stdout.splitlines() if line.startswith('lakeon-')}
+            if names-expected_namespaces: raise ProtocolError('UNKNOWN_LOCAL_NETWORK_NAMESPACE')
+        for row in inventory['allocations']:
+            record=records.get(row['identity']['allocation_id'])
+            if record:
+                if record['identity'] != row['identity']:
+                    raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+                row['state'] = record['state']
+                if record['state'] == 'STARTING':
+                    unit = self._resolve(record['allocation'])
+                    row['state'] = self.driver.driver.routing_state(unit, 55433)
+        inventory['revision']+=journal_snapshot['revision']
+        return inventory
+    def health(self):
+        self.journal.live_snapshot()
+        return self._host_status()
+    def reconciliation_view(self):
+        return dict(host=asdict(self.journal.host),session_id=self.session_id,**self.inventory())
+
+    # ------------------------------------------------------- cell-only RPCs
+    def hibernate(self,allocation_id,body,peer_check):
+        """POST /v1/endpoints/{id}/hibernate: stop the postmaster, keep the disk.
+
+        S1 -> S2. The cgroup subtree and the process tree are released, but the
+        slot, the network namespace and the local PGDATA/LFC directory are kept
+        so the next STARTING reuses them in place; no revocation tombstone is
+        written, so the same allocation can be claimed again.
+        """
+        with self.endpoint_lock(allocation_id), self.membership_lock:
+            peer_check()
+            try:
+                request=json.loads(body,object_pairs_hook=_object)
+            except ValueError: raise ProtocolError('INVALID_HIBERNATE',400) from None
+            if not isinstance(request,dict) or set(request)!={'api_version','command_id','issued_at_ms','expires_at_ms'}:
+                raise ProtocolError('INVALID_HIBERNATE',400)
+            if type(request['api_version']) is not int or request['api_version']!=1:
+                raise ProtocolError('INVALID_HIBERNATE',400)
+            identifier(request['command_id'])
+            issued,expires=request['issued_at_ms'],request['expires_at_ms']
+            if type(issued) is not int or type(expires) is not int or not 0<expires-issued<=60000:
+                raise ProtocolError('INVALID_HIBERNATE',400)
+            now=self.gate.now_ms()
+            if type(now) is not int or issued>now+5000 or expires<=now:
+                raise ProtocolError('COMMAND_EXPIRED_OR_FUTURE')
+            record=self.journal.inspect(allocation_id)
+            if record is None: raise ProtocolError('ALLOCATION_NOT_OBSERVED',404)
+            if record['state']=='HIBERNATED': return record
+            if record['state']!='STARTING': raise ProtocolError('ALLOCATION_NOT_STARTING')
+            identity=ComputeIdentity(**record['identity'])
+            descriptor=self.catalog.get(allocation_id)
+            unit=self.unit(descriptor)
+            if unit.identity!=identity: raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+            from .systemd_driver import DriverError as _DriverError
+            try:
+                proof=self.driver.driver.stop(unit)
+            except _DriverError as error:
+                raise ProtocolError('HIBERNATE_FAILED',409) from None
+            # Clean stale unix socket & lock files now that the cgroup is proven empty
+            # so S2->S1 wake inside a fresh PID namespace never collides with an old lock.
+            work_dir=Path(unit.working_directory)
+            for stale in (*(work_dir/'socket').glob('.s.PGSQL.*'), work_dir/'pgdata'/'postmaster.pid'):
+                try:
+                    if stale.exists() and not stale.is_symlink(): stale.unlink()
+                except OSError: pass
+            return self.journal.park(identity,proof['evidence_digest'],'HIBERNATED')
+
+    def reconfigure(self,allocation_id,body,peer_check):
+        """POST /v1/endpoints/{id}/reconfigure: apply an allowed SIGHUP parameter.
+
+        Only PGC_SIGHUP-safe parameters may travel this path. `shared_buffers`
+        and `max_connections` are PGC_POSTMASTER: they need a restart, so they
+        are rejected here rather than silently ignored.
+        """
+        from .resources import absolute_path
+        with self.endpoint_lock(allocation_id):
+            peer_check()
+            try:
+                request=json.loads(body,object_pairs_hook=_object)
+                if not isinstance(request,dict) or set(request)!={'api_version','command_id','issued_at_ms','expires_at_ms','settings'}:
+                    raise ValueError()
+                if type(request['api_version']) is not int or request['api_version']!=1: raise ValueError()
+                identifier(request['command_id'])
+                issued,expires=request['issued_at_ms'],request['expires_at_ms']
+                if type(issued) is not int or type(expires) is not int or not 0<expires-issued<=60000: raise ValueError()
+                settings=request['settings']
+                if not isinstance(settings,dict) or not 1<=len(settings)<=32: raise ValueError()
+                for name,value in settings.items():
+                    from .neon import SIGHUP_SETTINGS
+                    if name not in SIGHUP_SETTINGS: raise ValueError()
+                    if not isinstance(value,str) or not 1<=len(value)<=256 or '\n' in value or '\x00' in value:
+                        raise ValueError()
+            except (ValueError,KeyError,TypeError):
+                raise ProtocolError('INVALID_RECONFIGURE',400) from None
+            now=self.gate.now_ms()
+            if type(now) is not int or request['issued_at_ms']>now+5000 or request['expires_at_ms']<=now:
+                raise ProtocolError('COMMAND_EXPIRED_OR_FUTURE')
+            record=self.journal.inspect(allocation_id)
+            if record is None: raise ProtocolError('ALLOCATION_NOT_OBSERVED',404)
+            if record['state']!='STARTING': raise ProtocolError('ALLOCATION_NOT_STARTING')
+            descriptor=self.catalog.get(allocation_id)
+            launch=self.launch(descriptor)
+            config_path=absolute_path(launch.config_path)
+            config=json.loads(Path(config_path).read_text())
+            spec=config['spec']
+            applied={}
+            for name,value in settings.items():
+                known=[s for s in spec['cluster']['settings'] if s['name']==name]
+                if known:
+                    known[0]['value']=value
+                else:
+                    spec['cluster']['settings'].append(dict(name=name,value=value,vartype='string'))
+                applied[name]=value
+            # Persist into config.json for future restarts AND postgresql.auto.conf
+            # so SIGHUP to the live postgres postmaster reloads PGC_SIGHUP settings immediately.
+            atomic_private_json(config_path,config,launch.uid)
+            pgdata=Path(launch.work_directory)/'pgdata'
+            if pgdata.is_dir():
+                auto_conf=pgdata/'postgresql.auto.conf'
+                existing_lines=[]
+                if auto_conf.is_file():
+                    existing_lines=[ln for ln in auto_conf.read_text().splitlines()
+                                    if not any(ln.lstrip().startswith(k+' =') or ln.lstrip().startswith(k+'=') for k in applied)]
+                for name,value in applied.items():
+                    escaped=value.replace("'","''")
+                    existing_lines.append(f"{name} = '{escaped}'")
+                tmp_conf=pgdata/'.postgresql.auto.conf.tmp'
+                tmp_conf.write_text('\n'.join(existing_lines)+'\n')
+                os.chown(tmp_conf,launch.uid,launch.gid)
+                os.chmod(tmp_conf,0o600)
+                os.replace(tmp_conf,auto_conf)
+            self.signal_slot(descriptor['slot'],'HUP')
+            return dict(api_version=1,allocation_id=allocation_id,applied=applied,signalled=True)
+
+    def signal_slot(self,slot,signal_name):
+        """Deliver one signal to the endpoint's postmaster inside its namespace."""
+        for pid in self.slot_postmaster_pids(slot):
+            try: os.kill(pid,{'HUP':1,'TERM':15}[signal_name])
+            except (ProcessLookupError,KeyError): pass
+        return True
+
+    def slot_postmaster_pids(self,slot):
+        try:
+            descriptor_rows=[d for d in self.catalog.inventory()['allocations']
+                             if self.catalog.get(d['identity']['allocation_id'])['slot']==slot]
+        except Exception:
+            return []
+        pids=[]
+        for row in descriptor_rows:
+            descriptor=self.catalog.get(row['identity']['allocation_id'])
+            unit=self.unit(descriptor)
+            try:
+                pids.extend(self.driver.driver.postmaster_pids(unit))
+            except Exception:
+                continue
+        return pids
+
+    def cell_resources(self):
+        """GET /v1/cell/resources: the answer to `kubectl exec isComputeInUse`."""
+        with self.membership_lock:
+            inventory=self.catalog.inventory()
+        endpoints=[]
+        for row in inventory['allocations']:
+            descriptor=self.catalog.get(row['identity']['allocation_id'])
+            unit=self.unit(descriptor)
+            entry=dict(endpoint=row['identity']['allocation_id'],slot=descriptor['slot'],
+                       state=row['state'],pg_port=descriptor['pg_port'])
+            try:
+                entry['observed']=self.driver.driver.resources(unit)
+            except Exception:
+                entry['observed']=dict(resident=False)
+            endpoints.append(entry)
+        if self.sampler is not None:
+            snapshot=self.sampler.snapshot()
+            for entry in endpoints:
+                sample=snapshot['endpoints'].get(entry['endpoint'])
+                if sample: entry['sample']=sample
+            return dict(api_version=1,observed_at_ms=snapshot['observed_at_ms'],cell=snapshot['cell'],endpoints=endpoints)
+        return dict(api_version=1,observed_at_ms=int(time.time()*1000),
+                    cell=dict(endpoints=len(endpoints)),endpoints=endpoints)
+    def launch(self,descriptor):
+        allocation=descriptor['allocation']
+        identity=ComputeIdentity(**allocation['identity'])
+        slot=descriptor['slot']
+        root=self.manifest['work_root']+'/'+str(slot)
+        guaranteed=self.journal.host.compute_class=='guaranteed'
+        limits=ResourceLimits(1000,2*1024**3 if guaranteed else 640*1024**2,2*1024**3,512,
+                              2*1024**3 if guaranteed else 0,
+                              (self.manifest['compute_cpus'][slot],) if guaranteed else tuple(self.manifest['compute_cpus']))
+        # A1/A2 for a cell: the ceilings come from the endpoint's plan, not from
+        # the 7-CPU host partition a native D3 host asserts.
+        plan_cu=descriptor.get('plan_cu')
+        if self.driver_name=='cgroup' and plan_cu:
+            limits=cell_limits(plan_cu,descriptor.get('max_connections',6))
+        # The PG runtime bundle is chosen per endpoint: a cell may hold endpoints
+        # on different PostgreSQL versions and switch them lazily at a sleep
+        # boundary (G0.14). Absent a bundle the manifest's default is used.
+        artifacts=self.runtime_path(descriptor.get('runtime_digest'))
+        launch=NeonLaunch(identity,self.manifest['uid_base']+slot,self.manifest['uid_base']+slot,
+                          artifacts,root+'/work',root+'/config.json',
+                          55433,55434,55435,55436,limits,self.sandbox.names(identity,slot)[-1],
+                          postgres_binary=self.manifest.get('postgres_binary','') or '',
+                          direct_postgres=self.pg_launch=='postgres',
+                          server_settings=self._server_settings(descriptor))
+        unit=self.sandbox.unit(launch,slot,self.manifest['runtime_rootfs'],
+                               private_work_mount=descriptor.get('work_mount_version')==1,
+                               private_audit_mounts=descriptor.get('audit_mount_version')==1,
+                               runtime_bundle=(artifacts if artifacts!=self.manifest['runtime_artifacts'] else ''))
+        if descriptor.get('services_version')==1:
+            unit=replace(unit,argv=('/usr/bin/python3','-I','/opt/lakeon/compute-agent/lakeon_compute_agent/private_launch.py',
+                                    root+'/services.json')+unit.argv)
+        return replace(launch,execution_unit=unit,
+                       routing_host=descriptor['pg_host'],routing_port=descriptor['pg_port'])
+    def unit(self,descriptor):
+        return self.launch(descriptor).unit_spec()
+    def resolve(self,execution_ref,allocation):
+        descriptor=self.catalog.get(allocation.identity.allocation_id)
+        if descriptor['execution_ref']!=execution_ref or descriptor['allocation']!=asdict(allocation):
+            raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+        return self.unit(descriptor)
+    def cancel_unprepared(self, allocation_id, body, peer_check):
+        from .protocol import AgentCommand
+        with self.endpoint_lock(allocation_id), self.membership_lock:
+            try:
+                request=json.loads(body,object_pairs_hook=_object)
+                if set(request)!={'api_version','command_id','issued_at_ms','expires_at_ms','allocation'} or type(request['api_version']) is not int or request['api_version']!=1:
+                    raise ValueError()
+                identifier(request['command_id'])
+                raw=request['allocation']
+                allocation=AllocationSpec(identity=ComputeIdentity(**raw['identity']),spec_digest='0'*64,
+                        **{k:v for k,v in raw.items() if k!='identity'})
+                if allocation.identity.allocation_id!=allocation_id: raise ValueError()
+                issued,expires=request['issued_at_ms'],request['expires_at_ms']
+                if type(issued) is not int or type(expires) is not int or not 0<expires-issued<=60000: raise ValueError()
+                command=AgentCommand(request['command_id'],'STOP','0'*64,issued,expires,allocation)
+            except (KeyError,TypeError,ValueError):
+                raise ProtocolError('INVALID_CANCELLATION',400) from None
+            def authorize():
+                peer_check()
+                self.gate.check(command)
+            authorize()
+            try:
+                self.catalog.get(allocation_id)
+            except ProtocolError as error:
+                if error.code!='ALLOCATION_NOT_PREPARED': raise
+                # No START can acquire the host lock or resolve a unit without a
+                # prepared descriptor. Audit the actual host before recording absence.
+                self._inventory()
+                if self.journal.inspect(allocation_id) is not None: raise ProtocolError('JOURNAL_IDENTITY_CONFLICT')
+            receipt=self.catalog.cancel_missing(raw,authorize)
+            authorize()
+            return dict(api_version=1,status='PREPARED' if receipt is None else 'CANCELLED',receipt=receipt)
+
+    def prepare(self,allocation_id,body,peer_check):
+        with self.endpoint_lock(allocation_id), self.membership_lock:
+            if self.draining: raise ProtocolError('CELL_DRAINING',409)
+            return self._prepare(allocation_id,body,peer_check)
+    def _prepare(self,allocation_id,body,peer_check):
+        try:
+            request=json.loads(body,object_pairs_hook=_object)
+            if set(request)!={'api_version','command_id','issued_at_ms','expires_at_ms','allocation','compute_config'} or type(request['api_version']) is not int or request['api_version']!=1:
+                raise ValueError()
+            identifier(request['command_id'])
+            runtime_digest=request['compute_config'].get('runtime_digest')
+            if runtime_digest is not None:
+                from .model import digest as _digest
+                _digest(runtime_digest)
+                if runtime_digest not in (self.manifest.get('runtimes') or {}):
+                    raise ValueError('unknown runtime bundle')
+            services=request['compute_config'].get('runtime_services')
+            if 'runtime_services' in request['compute_config']:
+                from .private_launch import service_environment
+                service_environment(services)
+                spec=request['compute_config'].get('spec',{})
+                if bool(services['exporter'])!=bool(spec.get('lakeon_index_export')):
+                    raise ValueError()
+            raw=request['allocation']
+            if 'spec_digest' in raw: raise ValueError()
+            allocation=AllocationSpec(identity=ComputeIdentity(**raw['identity']),spec_digest='0'*64,
+                **{k:v for k,v in raw.items() if k!='identity'})
+            if allocation.identity.allocation_id!=allocation_id: raise ValueError()
+            from .protocol import AgentCommand
+            command=AgentCommand(request['command_id'],'START','0'*64,request['issued_at_ms'],request['expires_at_ms'],allocation)
+            if any(type(request[k]) is not int for k in ('issued_at_ms','expires_at_ms')) or not 0<request['expires_at_ms']-request['issued_at_ms']<=60000:
+                raise ValueError()
+        except (ValueError,KeyError,TypeError): raise ProtocolError('INVALID_PREPARE',400) from None
+        def authorize():
+            peer_check()
+            self.gate.check(command)
+            if not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
+        authorize()
+        request_hash=hashlib.sha256(canonical(dict(allocation=raw,compute_config=request['compute_config'])).encode()).hexdigest()
+        def build(slot):
+            descriptor=dict(api_version=1,allocation=asdict(allocation),slot=slot,work_mount_version=1,
+                            pg_host=self.manifest.get('advertise_address') or self.manifest['private_address'],
+                            pg_port=self.manifest['pg_port_base']+slot,
+                            config_digest=hashlib.sha256(canonical(request['compute_config']).encode()).hexdigest())
+            # Per-endpoint PG runtime (A5) and the plan ceilings it is billed on.
+            if runtime_digest: descriptor['runtime_digest']=runtime_digest
+            plan=request['compute_config'].get('plan_cu')
+            if plan is not None:
+                connections=request['compute_config'].get('max_connections',64)
+                cell_limits(plan,connections)          # validate before reserving a slot
+                descriptor['plan_cu']=plan
+                descriptor['max_connections']=connections
+            settings=request['compute_config'].get('server_settings')
+            if settings:
+                descriptor['server_settings']=settings
+            if services is not None:
+                descriptor['services_version']=1
+                if spec.get('audit_log_level') in ('Metadata','Hipaa','Extended','Full'):
+                    descriptor['audit_mount_version']=1
+            unit=self.unit(descriptor)
+            descriptor['execution_ref']=execution_digest(unit)
+            descriptor['allocation']['spec_digest']=descriptor['execution_ref']
+            return descriptor
+        record = self.journal.inspect(allocation_id)
+        if record and record['state'] in ('REVOKED', 'STOPPED'):
+            raise ProtocolError('ALLOCATION_REVOKED')
+        # A previous daemon version could have released the catalog slot first.
+        # Hold that slot until its journal receipt exists, even across restarts.
+        held = {self.catalog.get(r['identity']['allocation_id'])['slot']
+                for r in self.journal.live_snapshot()['allocations'] if r['state'] == 'REVOKED'}
+        descriptor=self.catalog.reserve(allocation_id,request_hash,self.journal.host.max_slots,build,held)
+        authorize()
+        if descriptor['state']=='PREPARED':
+            # A descriptor outlives the agent that wrote it; repair the cluster
+            # directory if the work tree was lost, then return it unchanged.
+            if self.pg_launch=='postgres':
+                self._init_pgdata(self.launch(descriptor))
+            return descriptor
+        launch=self.launch(descriptor)
+        # Validate the trusted Neon config against the final sandbox intent;
+        # no caller-supplied paths survive.
+        original=AllocationSpec(identity=allocation.identity,**{k:v for k,v in raw.items() if k!='identity'},
+                                spec_digest=execution_digest(launch.unit_spec()))
+        config=configure({k:v for k,v in request['compute_config'].items() if k!='runtime_services'},original,launch)
+        parent=Path(launch.work_directory).parent
+        parent.mkdir(mode=0o700,exist_ok=True)
+        os.chmod(parent,0o711)
+        work=Path(launch.work_directory)
+        work.mkdir(mode=0o700,exist_ok=True)
+        os.chown(work,launch.uid,launch.gid)
+        socket_path=work/'socket'
+        socket_path.mkdir(mode=0o700,exist_ok=True)
+        os.chown(socket_path,launch.uid,launch.gid)
+        if services is not None: atomic_private_json(parent/'services.json',services,launch.uid)
+        atomic_private_json(launch.config_path,config,launch.uid)
+        for name,line in (('passwd',f'compute:x:{launch.uid}:{launch.gid}:Compute:/nonexistent:/usr/sbin/nologin\n'),
+                          ('group',f'compute:x:{launch.gid}:\n'),
+                          ('resolv.conf',''.join('nameserver '+server+'\n' for server in self.manifest['dns_servers'])+'options timeout:1 attempts:2\n')):
+            destination=parent/name
+            fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o644)
+            with os.fdopen(fd,'w') as stream:
+                # Override the service's private umask: these derived public
+                # identity/resolver files must be readable by the child UID.
+                os.fchmod(stream.fileno(),0o444)
+                stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+        Catalog.sync(parent)
+        authorize()
+        # The work tree exists from here on, so the cluster can be created.
+        if self.pg_launch=='postgres':
+            self._init_pgdata(launch)
+        authorize()
+        self.sandbox.prepare(launch.identity,descriptor['slot'],descriptor['pg_port'])
+        authorize()
+        self.catalog.transition(allocation_id,'PREPARED')
+        return self.catalog.get(allocation_id)
+    def _init_pgdata(self,launch):
+        """Create the endpoint's PGDATA once, as the endpoint's own UID.
+
+        Only the direct-postgres P0 mode needs this: compute_ctl would initialise
+        the cluster itself from the control-plane spec. initdb refuses to run as
+        root, so it is executed with the endpoint's credentials and the runtime
+        bundle's libraries - the same identity and environment the postmaster
+        will have.
+        """
+        pgdata=Path(launch.work_directory)/'pgdata'
+        if pgdata.exists():
+            return self._write_hba(pgdata,launch.uid)
+        initdb=Path(launch.artifacts_directory)/'v17/bin/initdb'
+        if not initdb.is_file():
+            raise ProtocolError('PG_RUNTIME_INCOMPLETE',500)
+        libraries=launch.artifacts_directory+'/lib:'+launch.artifacts_directory+'/v17/lib'
+        try:
+            result=subprocess.run([str(initdb),'-D',str(pgdata),'--no-sync','-U','cloud_admin',
+                                   '--auth=trust','--encoding=UTF8'],
+                                  capture_output=True,text=True,timeout=180,
+                                  user=launch.uid,group=launch.gid,extra_groups=[],
+                                  env={'PATH':'/usr/bin:/bin','LD_LIBRARY_PATH':libraries,
+                                       'LANG':'C','HOME':'/nonexistent'},
+                                  preexec_fn=no_new_privileges)
+        except (OSError,subprocess.TimeoutExpired):
+            raise ProtocolError('PG_INITDB_FAILED',500) from None
+        if result.returncode:
+            raise ProtocolError('PG_INITDB_FAILED',500)
+        self._write_hba(pgdata,launch.uid)
+        Catalog.sync(pgdata.parent)
+        return True
+
+    def _write_hba(self,pgdata,uid):
+        """Admit exactly the sources the cell's nftables allowlist admits.
+
+        initdb only writes local/loopback rules, so the door - which forwards the
+        proxy source addresses straight to the postmaster - would be refused by
+        pg_hba.conf. The lines mirror manifest['pg_sources']: the same set the
+        sandbox lets through, no broader.
+        """
+        path=Path(pgdata)/'pg_hba.conf'
+        if not path.is_file():
+            return False
+        try:
+            existing=path.read_text()
+        except OSError:
+            return False
+        wanted=['host all all '+source+' trust' for source in self.manifest['pg_sources']]
+        missing=[line for line in wanted if line not in existing.splitlines()]
+        if not missing:
+            return False
+        # The file must end up owned by THIS endpoint's uid: initdb created it
+        # 0600 for uid_base+slot, and a postmaster that cannot read it dies with
+        # `could not open file .../pg_hba.conf: Permission denied` — which is
+        # exactly what slot 1 did when this chowned to uid_base (slot 0's uid,
+        # correct only by coincidence, so the single-endpoint P0 run never saw it).
+        if type(uid) is not int or uid < 1:
+            raise ProtocolError('PG_IDENTITY_INVALID',500)
+        with open(path,'a') as stream:
+            stream.write('\n# shared cell: sources admitted through the door\n')
+            for line in missing:
+                stream.write(line+'\n')
+        # gid == uid for every reserved compute identity, so the numeric pair is
+        # authoritative; the passwd lookup is only a cross-check and must not be
+        # able to leave the file root-owned (which is the failure above).
+        try:
+            os.chown(path,uid,uid)
+            import pwd
+            account=pwd.getpwuid(uid)
+            if (account.pw_uid,account.pw_gid)!=(uid,uid):
+                os.chown(path,account.pw_uid,account.pw_gid)
+        except (KeyError,OSError):
+            pass
+        return True
+
+    def readiness(self,allocation):
+        descriptor=self.catalog.get(allocation.identity.allocation_id)
+        launch=self.launch(descriptor)
+        # Neon verification binds launch.unit_spec; sandbox intent remains fenced
+        # by protocol resolver. Adapt only the trusted local launch object.
+        # A7: one persistent libpq connection instead of a psql fork per poll.
+        from .readiness import transport
+        query,kind=transport(launch,READINESS_SQL,prefer=self.manifest.get('readiness_transport'))
+        self.readiness_transport=kind
+        return launch,query
+
+
+
+    # ------------------------------------------------ G0.14 zero-downtime APIs
+    def drain(self,body,peer_check):
+        """POST /v1/cell/drain: refuse new wakes and let in-flight work finish.
+
+        Endpoints are NOT killed: a backend mid-transaction is allowed to reach
+        ReadyForQuery. The drain flag only removes the cell from placement so a
+        Pod being replaced stops receiving work.
+        """
+        with self.membership_lock:
+            peer_check()
+            self._check_envelope(body)
+            self.draining=True
+            return self._drain_report()
+
+    def drain_status(self):
+        """GET /v1/cell/drain/status: the numbers a preStop hook polls."""
+        return self._drain_report()
+
+    def _drain_report(self):
+        active,unknown=self.active_txn_count()
+        resident=self.resident_endpoints()
+        return dict(api_version=1,session_id=self.session_id,draining=self.draining,
+                    active_txn_count=active,resident_count=len(resident),
+                    unknown_endpoints=unknown)
+
+    def _check_envelope(self,body):
+        """Validate a command envelope shared by drain/reload."""
+        try:
+            request=json.loads(body,object_pairs_hook=_object)
+            if not isinstance(request,dict) or set(request)!={'api_version','command_id','issued_at_ms','expires_at_ms'}:
+                raise ValueError()
+            if type(request['api_version']) is not int or request['api_version']!=1: raise ValueError()
+            identifier(request['command_id'])
+            issued,expires=request['issued_at_ms'],request['expires_at_ms']
+            if type(issued) is not int or type(expires) is not int or not 0<expires-issued<=60000: raise ValueError()
+        except (ValueError,KeyError,TypeError):
+            raise ProtocolError('INVALID_CELL_COMMAND',400) from None
+        now=self.gate.now_ms()
+        if type(now) is not int or request['issued_at_ms']>now+5000 or request['expires_at_ms']<=now:
+            raise ProtocolError('COMMAND_EXPIRED_OR_FUTURE')
+        return request
+
+    def resident_endpoints(self):
+        """Endpoints whose cgroup subtree currently holds a process tree."""
+        with self.membership_lock:
+            rows=self.catalog.inventory()['allocations']
+        result=[]
+        for row in rows:
+            key=row['identity']['allocation_id']
+            try:
+                observed=self.driver.driver.resources(self.unit(self.catalog.get(key)))
+            except Exception:
+                continue
+            if observed.get('resident'): result.append(key)
+        return result
+
+    def active_txn_count(self):
+        """Backends mid-transaction across the cell, from the live postmasters.
+
+        Only two counters leave each endpoint (active, idle-in-transaction).
+        An endpoint that cannot be asked is reported as unknown rather than
+        silently counted as idle: a drain must not end on a guess.
+        """
+        from .neon import ACTIVITY_SQL
+        from .readiness import transport
+        with self.membership_lock:
+            rows=self.catalog.inventory()['allocations']
+        total=0; unknown=0
+        for row in rows:
+            key=row['identity']['allocation_id']
+            record=self.journal.inspect(key)
+            if not record or record['state']!='STARTING':
+                continue
+            try:
+                launch=self.launch(self.catalog.get(key))
+                query,kind=transport(launch,{ACTIVITY_SQL},
+                                     prefer=self.manifest.get('readiness_transport'))
+                observation=query(ACTIVITY_SQL,2)
+            except Exception:
+                unknown+=1
+                continue
+            if isinstance(observation,dict):
+                total+=int(observation.get('active') or 0)
+                total+=int(observation.get('idle_in_transaction') or 0)
+        return total,unknown
+
+    def reload(self,body,peer_check):
+        """POST /v1/cell/reload: hot re-exec the agent, keep every postmaster.
+
+        `os.execv` replaces this process in place. Because the sandbox is not
+        tied to the agent's lifetime (no PR_SET_PDEATHSIG) and the endpoint
+        cgroups, network namespaces and journal are all durable, the new image
+        reattaches to the running process trees instead of restarting them.
+        """
+        peer_check()
+        self._check_envelope(body)
+        if not self.manifest_path:
+            raise ProtocolError('RELOAD_UNAVAILABLE',409)
+        threading.Timer(0.25,self._exec_self).start()
+        return dict(api_version=1,reloading=True,session_id=self.session_id,
+                    endpoints_preserved=len(self.resident_endpoints()))
+
+    def _exec_self(self):
+        argv=[sys.executable,'-m','lakeon_compute_agent','serve','--manifest',self.manifest_path]
+        try:
+            os.execv(sys.executable,argv)
+        except OSError:
+            pass  # the old process keeps serving; nothing is torn down
+
+    def cell_summary(self):
+        """Fixed-size cell health view: safe to poll without leaking endpoint data."""
+        if self.sampler is None:
+            return dict(driver=self.driver_name,endpoints=None)
+        snapshot=self.sampler.snapshot()
+        return dict(driver=self.driver_name,observed_at_ms=snapshot['observed_at_ms'],
+                    endpoints=snapshot['cell'].get('endpoints'),
+                    resident=snapshot['cell'].get('resident'),
+                    n_active_queries=snapshot['cell'].get('n_active_queries'))
+
+    def cell_status(self):
+        """GET /v1/cell/status: operator view of cell session, runtimes, and drain state."""
+        return dict(api_version=1,host=asdict(self.journal.host),session_id=self.session_id,
+                    driver=self.driver_name,pg_launch=self.pg_launch,draining=self.draining,
+                    runtimes=sorted((self.manifest.get('runtimes') or {}).keys()),
+                    resident_count=len(self.resident_endpoints()))
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description='Native Lakeon compute host Agent')
+    parser.add_argument('action',choices=('initialize','serve','check','provision-identities'))
+    parser.add_argument('--manifest',default='/etc/lakeon-compute-agent/host.json')
+    args=parser.parse_args(argv)
+    os.umask(0o077)
+    if os.geteuid()!=0: raise RuntimeError('NATIVE_ROOT_REQUIRED')
+    manifest=trusted_json(args.manifest)
+    host=HostIdentity(**manifest['host'])
+    if Path('/proc/sys/kernel/random/boot_id').read_text().strip()!=host.boot_id:
+        raise RuntimeError('HOST_BOOT_ID_MISMATCH')
+    name=driver_name(manifest)
+    if name=='cgroup':
+        # D1 has no systemd: the cell container is the isolation boundary, and
+        # the cgroup driver's own self-check is the environment gate.
+        driver=CgroupDriver(host,Path(manifest.get('state_root','/var/lib/cell-agent'))/'locks',
+                            root=manifest.get('cgroup_root','/sys/fs/cgroup'))
+        driver.verify_environment()
+        # Create and delegate cell.slice before serving: the admission check
+        # treats a delegated slice as the cell's budget, and an endpoint cannot
+        # be admitted to a slice that does not exist yet.
+        driver.prepare_cell()
+    else:
+        NativeHost().verify_environment()
+    state=Path(manifest['state_root'])
+    if args.action=='initialize':
+        state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with ProcessLock(state/'process.lock'):
+        if args.action=='provision-identities':
+            from .identities import ensure_identities
+            ensure_identities(manifest['uid_base'],host.max_slots,provision=True)
+            return
+        if args.action=='initialize':
+            AgentJournal.initialize(state/'journal.sqlite',host)
+            Catalog.initialize(state/'catalog.sqlite')
+            (state/'locks').mkdir(mode=0o700,exist_ok=True)
+            return
+        journal=AgentJournal(state/'journal.sqlite',host)
+        catalog=Catalog(state/'catalog.sqlite')
+        sandbox=Sandbox(manifest)
+        protocol=NativeProtocol(manifest,journal,catalog,sandbox,state/'locks')
+        protocol.manifest_path=str(Path(args.manifest).resolve())
+        preflight(manifest,host)
+        if args.action=='check': return
+        context=server_context(manifest['tls_cert'],manifest['tls_key'],manifest['tls_ca'])
+        policy=PeerPolicy(lambda:set(trusted_json(manifest['peer_inventory'])['fingerprints']))
+        with AgentHTTPServer((manifest['private_address'],manifest['agent_port']),context,protocol,policy) as server:
+            server.serve_forever(poll_interval=0.5)
+
+
+def preflight(manifest,host):
+    """Deployment gate. A failed gate never changes the machine's security policy."""
+    import shutil
+    from .resources import parse_cpu_set, absolute_path
+    cell=driver_name(manifest)=='cgroup'
+    # A cell container has no systemd, no timedatectl and no host psql16; the
+    # sandbox, netfilter and namespace primitives are the ones it must provide.
+    # `ss` belongs to both sets: on a cell it is what the D1 network
+    # observation uses (`ip netns exec <ns> ss -H -ltn sport = :<pg port>`), and
+    # a cell image whose PATH hides it in /usr/sbin fails every routing_state and
+    # /ready call with NETWORK_OBSERVATION_INCOMPLETE instead of at startup.
+    required=('bwrap','ip','nft','conntrack','ss') if cell else (
+        'bwrap','ip','ss','nft','psql','timedatectl','systemd-run')
+    for name in required:
+        if shutil.which(name) is None: raise RuntimeError('HOST_DEPENDENCY_MISSING')
+    if not cell and not NativeHost().run(['/usr/bin/psql','--version']).stdout.startswith('psql (PostgreSQL) 16.'):
+        raise RuntimeError('HOST_PSQL16_REQUIRED')
+    for root_name in ('runtime_rootfs','state_root','work_root'):
+        root=Path(manifest[root_name])
+        for path in (root,*root.parents):
+            info=path.lstat()
+            if path.is_symlink() or info.st_uid!=0 or stat.S_IMODE(info.st_mode)&0o022:
+                raise RuntimeError('HOST_ROOT_UNTRUSTED')
+    if Path('/proc/sys/net/ipv4/ip_forward').read_text().strip()!='1':
+        raise RuntimeError('HOST_FORWARDING_REQUIRED')
+    if type(manifest['pg_port_base']) is not int or not 1024<=manifest['pg_port_base']<=65536-host.max_slots:
+        raise RuntimeError('HOST_PORT_RANGE_INVALID')
+    if manifest['agent_port'] in range(manifest['pg_port_base'],manifest['pg_port_base']+host.max_slots):
+        raise RuntimeError('AGENT_PORT_OVERLAPS_PG_RANGE')
+    for port in range(manifest['pg_port_base'],manifest['pg_port_base']+host.max_slots):
+        with socket.socket() as probe:
+            try: probe.bind((manifest['private_address'],port))
+            except OSError: raise RuntimeError('HOST_PG_PORT_ALREADY_BOUND') from None
+    from .identities import ensure_identities, verify_traversal
+    ensure_identities(manifest['uid_base'],host.max_slots)
+    if stat.S_IMODE(Path(manifest['work_root']).stat().st_mode)!=0o711:
+        raise RuntimeError('DEDICATED_WORK_ROOT_0711_REQUIRED')
+    for uid in range(manifest['uid_base'],manifest['uid_base']+host.max_slots):
+        verify_traversal(manifest['work_root'],manifest['runtime_rootfs'],uid)
+    import ipaddress
+    network=ipaddress.IPv4Network(manifest['subnet'])
+    routes=json.loads(NativeHost().run(['ip','-j','route','show','table','all']).stdout)
+    for route in routes:
+        destination=route.get('dst','default')
+        if destination=='default' or route.get('dev','').startswith('lv'): continue
+        if network.overlaps(ipaddress.ip_network(destination,strict=False)):
+            raise RuntimeError('ALLOCATION_SUBNET_OVERLAPS_HOST_ROUTE')
+    if cell:
+        cell_preflight(manifest,host)
+    else:
+        observed=resources(manifest['work_root'])
+        cpus=set(manifest['compute_cpus'])
+        if len(cpus)!=7 or len(cpus)!=len(manifest['compute_cpus']) or any(type(c) is not int for c in cpus):
+            raise RuntimeError('APPROVED_CPU_PLACEMENT_REQUIRED')
+        if not approved_placement(manifest['compute_cpus'],host.compute_class,observed['parent_numeric']):
+            raise RuntimeError('APPROVED_CPU_PLACEMENT_DRIFT')
+        if host.compute_class=='guaranteed':
+            ceiling=(observed['memory']['MemTotal']-2*1024**3)//(2*1024**3)
+            if host.max_slots>min(6,ceiling): raise RuntimeError('GUARANTEED_CAPACITY_UNSAFE')
+        else:
+            # A4: the rollout capacity is a versioned approval, not a constant.
+            if host.max_slots>approved_capacity(host.policy_version,host.compute_class):
+                raise RuntimeError('SHARED_ROLLOUT_CAPACITY_UNAPPROVED')
+            parent=observed['parent']
+            quota,period=parent['cpu.max'].split()
+            if quota=='max' or int(quota)!=7*int(period) or parent['memory.high']!=str(10*1024**3) or parent['memory.max']!=str(12*1024**3):
+                raise RuntimeError('SHARED_PARENT_LIMIT_MISMATCH')
+        budget=observed['disk_available_bytes']
+    if not cell and budget<manifest['minimum_free_disk_bytes']:
+        raise RuntimeError('HOST_DISK_BUDGET_UNAVAILABLE')
+    if manifest.get('postgres_binary'):
+        absolute_path(manifest['postgres_binary'])
+    rootfs=Path(manifest['runtime_rootfs'])
+    for binary in (manifest['runtime_artifacts']+'/bin/compute_ctl',manifest.get('postgres_binary') or manifest['runtime_artifacts']+'/v17/bin/postgres','/bin/true'):
+        path=rootfs/binary.lstrip('/')
+        if not path.is_file() or not os.access(path,os.X_OK): raise RuntimeError('PINNED_RUNTIME_INCOMPLETE')
+        for ancestor in (path,*path.parents):
+            info=ancestor.stat()
+            if info.st_uid!=0 or stat.S_IMODE(info.st_mode)&0o022:
+                raise RuntimeError('RUNTIME_BINARY_UNTRUSTED')
+    # Exercise the maintained primitive as the future unprivileged child. AppArmor
+    # or userns denial remains a deployment blocker, never a policy toggle.
+    uid=manifest['uid_base']
+    result=subprocess.run(['/usr/bin/bwrap','--unshare-pid','--unshare-ipc','--unshare-uts','--unshare-net',
+                           '--ro-bind',str(rootfs),'/','--proc','/proc','--dev','/dev','--cap-drop','ALL','--','/bin/true'],
+                          user=uid,group=uid,extra_groups=[],capture_output=True,timeout=10,preexec_fn=no_new_privileges)
+    if result.returncode: raise RuntimeError('HOST_SANDBOX_UNSUPPORTED')
+
+
+def cell_preflight(manifest,host):
+    """D1 gates: cell class budget, kernel ceilings and the cgroup environment.
+
+    A1/A2: the 7-CPU/10GiB/12GiB host assertions describe a native D3 host. In
+    a cell those come from the container's own cgroup, cross-checked against
+    the class the manifest declares, so a Pod that is smaller than its declared
+    class can never silently overcommit.
+    """
+    from .policy import CELL_CLASSES
+    from .resources import absolute_path
+    root=Path(absolute_path(manifest.get('cgroup_root','/sys/fs/cgroup')))
+    cell_class=manifest.get('cell_class')
+    if cell_class not in CELL_CLASSES:
+        raise RuntimeError('CELL_CLASS_REQUIRED')
+    budget=CELL_CLASSES[cell_class]
+    if manifest.get('clock_trusted') is not True:
+        raise RuntimeError('CELL_CLOCK_NOT_ASSERTED')
+    if host.compute_class!='overcommitted':
+        raise RuntimeError('CELL_COMPUTE_CLASS_INVALID')
+    if host.max_slots>min(budget['max_slots'],approved_capacity(host.policy_version,'overcommitted')):
+        raise RuntimeError('SHARED_ROLLOUT_CAPACITY_UNAPPROVED')
+    observed=resources(manifest['work_root'],parent=root,cgroup_root=root)
+    numeric=observed['parent_numeric']
+    if numeric['memory_max_bytes'] is not None and numeric['memory_max_bytes']<budget['memory_bytes']:
+        raise RuntimeError('CELL_POD_BUDGET_BELOW_CLASS')
+    # cpu.max is a quota PER PERIOD, not per second: `1400000 100000` is 14 CPUs.
+    # Comparing the raw quota against `cpu_millis*1000` demanded 10x the class
+    # budget whenever the period is the usual 100ms (it only ever passed when the
+    # cgroup had no quota at all, which is why the native D1 form never saw it).
+    # Scale by the observed period and stay in integer arithmetic.
+    if (numeric['cpu_quota_us'] is not None
+            and numeric['cpu_quota_us']*1000<numeric['cpu_period_us']*budget['cpu_millis']):
+        raise RuntimeError('CELL_POD_BUDGET_BELOW_CLASS')
+    if observed['disk_available_bytes']<manifest['minimum_free_disk_bytes']:
+        raise RuntimeError('HOST_DISK_BUDGET_UNAVAILABLE')
+    prefix=ipaddress_module().IPv4Network(manifest['subnet']).prefixlen
+    if prefix!=budget['prefixlen']:
+        raise RuntimeError('CELL_SUBNET_CLASS_MISMATCH')
+    # D-NET-4: read every ceiling the door count depends on, before opening one.
+    low,high=(int(v) for v in Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    if low<=manifest['pg_port_base']+host.max_slots:
+        raise RuntimeError('CELL_EPHEMERAL_PORT_OVERLAPS_PG_RANGE')
+    if int(Path('/proc/sys/kernel/pid_max').read_text().strip())<4*host.max_slots+1024:
+        raise RuntimeError('CELL_PID_MAX_TOO_SMALL')
+    descendants=(root/'cgroup.max.descendants')
+    limit=descendants.read_text().strip() if descendants.exists() else 'max'
+    if limit!='max' and int(limit)<host.max_slots+8:
+        raise RuntimeError('CELL_CGROUP_DESCENDANTS_TOO_SMALL')
+    import resource
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0]<host.max_slots*8+512:
+        raise RuntimeError('CELL_NOFILE_LIMIT_TOO_SMALL')
+    return dict(cell_class=cell_class,budget=budget,ephemeral_ports=[low,high],pid_max=True)
+
+
+def ipaddress_module():
+    import ipaddress
+    return ipaddress

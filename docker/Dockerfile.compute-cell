@@ -1,0 +1,94 @@
+# syntax=docker/dockerfile:1
+#
+# lakebase-compute-cell: shared compute cell image built from lakebase-compute-cell.
+#
+# Build context: the lakebase-compute-cell repository root.
+#   docker build -f docker/Dockerfile.compute-cell \
+#     --build-arg BASE_IMAGE=lakeon-compute-v17:c18 \
+#     -t lakebase-compute-cell:p0 .
+
+ARG BASE_IMAGE=lakeon-compute-v17:c18
+FROM ${BASE_IMAGE}
+
+USER root
+
+RUN set -eux; \
+    if command -v apt-get >/dev/null 2>&1; then \
+      apt-get update; \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bubblewrap ca-certificates conntrack findutils iproute2 libcap2-bin lsof \
+        nftables openssl procps python3 python3-psycopg2; \
+      rm -rf /var/lib/apt/lists/*; \
+    elif command -v dnf >/dev/null 2>&1; then \
+      dnf makecache -y; \
+      dnf install -y --setopt=install_weak_deps=False \
+        bubblewrap ca-certificates conntrack-tools findutils iproute iproute-tc \
+        libcap lsof nftables openssl procps-ng python3; \
+      candidate=$(dnf -q list --available 'python3.1[0-9]' 'python3.9' 'python39' 2>/dev/null \
+        | awk '$1 ~ /^python3\.[0-9]+|^python39/ {print $1}' | sort -uV | tail -1); \
+      if [ -n "$candidate" ]; then \
+        dnf install -y --setopt=install_weak_deps=False "$candidate" || true; \
+        dnf install -y --setopt=install_weak_deps=False "${candidate}-psycopg2" \
+          || dnf install -y --setopt=install_weak_deps=False python3-psycopg2 || true; \
+      else \
+        dnf install -y --setopt=install_weak_deps=False python3-psycopg2 || true; \
+      fi; \
+      dnf clean all; \
+    else \
+      echo 'no supported package manager (apt-get or dnf) in the base image' >&2; exit 1; \
+    fi
+
+RUN rm -f /etc/service/pgbouncer /usr/local/bin/pgbouncer \
+          /bin/postgres_exporter /bin/pgbouncer_exporter /bin/sql_exporter \
+          /usr/local/bin/postgres_exporter \
+    && rm -f /etc/postgres_exporter.yml /etc/sql_exporter.yml \
+             /etc/neon_collector.yml /etc/sql_exporter_autoscaling.yml \
+             /etc/neon_collector_autoscaling.yml
+
+RUN for binary in psql postgres pg_ctl initdb pg_basebackup; do \
+      if [ ! -e "/usr/bin/${binary}" ]; then \
+        for candidate in "/usr/local/pgsql/bin/${binary}" "/usr/local/bin/${binary}" \
+                         "/usr/local/v17/bin/${binary}"; do \
+          if [ -x "$candidate" ]; then ln -s "$candidate" "/usr/bin/${binary}"; break; fi; \
+        done; \
+      fi; \
+    done; \
+    for binary in bwrap nft conntrack ip ss; do \
+      for candidate in "/usr/bin/$binary" "/usr/sbin/$binary" "/sbin/$binary" \
+                       "/usr/local/bin/$binary" "/usr/local/sbin/$binary"; do \
+        if [ -x "$candidate" ]; then \
+          [ "$candidate" = "/usr/bin/$binary" ] || ln -sf "$candidate" "/usr/bin/$binary"; \
+          break; \
+        fi; \
+      done; \
+    done; \
+    if [ -d /usr/local/pgsql ] && [ ! -e /usr/local/bin/compute_ctl ]; then \
+      ln -s /usr/local/pgsql/bin/compute_ctl /usr/local/bin/compute_ctl; \
+    fi; \
+    python=""; \
+    for candidate in python3.12 python3.11 python3.10 python3.9 python3; do \
+      command -v "$candidate" >/dev/null 2>&1 && { python="$candidate"; break; }; \
+    done; \
+    [ -n "$python" ] && "$python" -c 'import sys, dataclasses; sys.exit(0 if sys.version_info >= (3, 7) else 1)' \
+      || { echo 'the agent needs Python >= 3.7 (dataclasses)' >&2; exit 1; }; \
+    printf '%s\n' "$python" > /usr/local/lib/cell-python
+
+COPY cell-agent/ /opt/lakebase/cell-agent/
+COPY docker/cell-init.py /opt/lakebase/cell-init.py
+RUN mkdir -p /usr/local/lib \
+    && printf '#!/bin/sh\nPY=$(cat /usr/local/lib/cell-python 2>/dev/null || echo python3)\nexec "$PY" -m lakeon_compute_agent "$@"\n' \
+         > /usr/local/bin/cell-agent \
+    && cp /opt/lakebase/cell-init.py /usr/local/bin/cell-init \
+    && chmod 0755 /usr/local/bin/cell-init \
+    && chmod 0755 /usr/local/bin/cell-agent \
+    && chmod -R a-w /opt/lakebase/cell-agent \
+    && find /opt/lakebase/cell-agent -name '__pycache__' -prune -exec rm -rf {} +
+
+ENV PYTHONPATH=/opt/lakebase/cell-agent \
+    PYTHONDONTWRITEBYTECODE=1 \
+    CELL_DRIVER=cgroup
+
+EXPOSE 8443 3090
+
+ENTRYPOINT ["/usr/local/bin/cell-init", "--", "/usr/local/bin/cell-agent"]
+CMD ["serve", "--manifest", "/etc/lakebase-cell/host.json"]
