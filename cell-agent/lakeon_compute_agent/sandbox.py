@@ -432,10 +432,11 @@ class Sandbox:
         # Older descriptors must reproduce their original unit digest for exact stop.
         work_mount = ('--tmpfs', self.manifest['work_root']) if private_work_mount else ()
         path = launch.artifacts_directory+'/bin:/usr/bin:/bin'
-        # A per-endpoint runtime bundle is mounted at the fixed in-sandbox path
-        # so the argv, LD_LIBRARY_PATH and every extension path stay version
-        # agnostic: only the mount changes when an endpoint switches PG version.
-        runtime_mount = ('--ro-bind', runtime_bundle, '/opt/neon') if runtime_bundle else ()
+        # A per-endpoint runtime bundle is mounted at /opt/neon when that mountpoint
+        # exists in the rootfs; otherwise the bundle is already read-only at runtime_bundle
+        # under rootfs and launch.artifacts_directory points directly to it.
+        runtime_mount = (('--ro-bind', runtime_bundle, '/opt/neon')
+                         if runtime_bundle and os.path.exists(os.path.join(rootfs, 'opt', 'neon')) else ())
         audit_mounts = ()
         if private_audit_mounts:
             # compute_ctl writes its config and starts its own rsyslogd inside this PID namespace.
