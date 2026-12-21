@@ -309,6 +309,78 @@ class CgroupDriver:
         if burst and (path / 'cpu.max.burst').exists():
             _write(path / 'cpu.max.burst', str(burst))
 
+    def update_limits_phase1(self, spec, target_limits):
+        """Phase 1 (sync, <0.5 ms): raise hard ceilings before POST /configure."""
+        path = self.slot_path(spec)
+        if not path.is_dir():
+            raise DriverError('CGROUP_SLOT_UNAVAILABLE')
+        files = target_limits.cgroup_v2_files
+        for name in ('memory.max', 'cpu.max', 'pids.max'):
+            _write(path / name, files[name])
+        # Exact readback of the hard ceilings.
+        try:
+            quota, period = _read(path / 'cpu.max').split()
+            if int(period) != CPU_PERIOD_US or int(quota) * 1000 != target_limits.cpu_max_millis * int(period):
+                raise ValueError('cpu.max')
+            if int(_read(path / 'memory.max')) != _page_aligned(target_limits.memory_max_bytes):
+                raise ValueError('memory.max')
+            if int(_read(path / 'pids.max')) != target_limits.tasks_max:
+                raise ValueError('pids.max')
+        except (ValueError, FileNotFoundError) as error:
+            raise DriverError('RESOURCE_READBACK_MISMATCH') from error
+
+    def update_limits_phase2(self, spec, target_limits):
+        """Phase 2 (async-safe): settle soft/VPA knobs after readiness."""
+        path = self.slot_path(spec)
+        if not path.is_dir():
+            return
+        files = target_limits.cgroup_v2_files
+        for name in ('memory.low', 'memory.high', 'cpu.weight'):
+            if name in files and (path / name).exists():
+                try:
+                    _write(path / name, files[name])
+                except DriverError:
+                    pass
+        burst = target_limits.cpu_burst_us
+        if burst and (path / 'cpu.max.burst').exists():
+            try:
+                _write(path / 'cpu.max.burst', str(burst))
+            except DriverError:
+                pass
+
+    def migrate_slot(self, old_spec, new_spec):
+        """Move a live provisional slot into the claimed endpoint's cgroup with target CU ceilings.
+
+        Phase-1 hard ceilings are applied on the target subtree BEFORE moving PIDs,
+        so compute_ctl and postgres never run under the 250m/512MiB idle floor.
+        """
+        with self._locked(new_spec):
+            old_path = self.slot_path(old_spec)
+            if not old_path.is_dir() or not self._populated(old_path):
+                raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
+            self.prepare_cell()
+            new_path = self._ensure_slot(new_spec)
+            self._write_limits(new_spec, new_path)
+            self._check_limits(new_spec, new_path)
+            pids = self._procs(old_path)
+            if not pids:
+                raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
+            for pid in pids:
+                try:
+                    _write(new_path / 'cgroup.procs', str(pid))
+                except DriverError:
+                    # A child may have exited concurrently; verify below.
+                    pass
+            # Any remaining PIDs in old_path must be migrated before rmdir.
+            remaining = self._procs(old_path)
+            for pid in remaining:
+                _write(new_path / 'cgroup.procs', str(pid))
+            self._remove_slot(old_spec, old_path)
+            receipt = self._inspect(new_spec)
+            if receipt is None:
+                raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
+            return receipt
+
     def _check_limits(self, spec, path):
         """Exact readback: a limit that is not yet in the kernel is not a limit."""
         try:

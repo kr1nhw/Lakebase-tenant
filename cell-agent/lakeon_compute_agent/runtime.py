@@ -171,6 +171,24 @@ class Catalog:
             db.execute('INSERT INTO preparations VALUES(?,?,?,?,?)',(allocation_id,request_hash,slot,'PREPARING',canonical(descriptor)))
             db.execute('UPDATE metadata SET revision=revision+1 WHERE id=1')
             return dict(descriptor,state='PREPARING')
+    def used_slots(self):
+        with self.transaction() as db:
+            return {row[0] for row in db.execute("SELECT slot FROM preparations WHERE state<>'STOPPED'")}
+    def reserve_at_slot(self,allocation_id,request_hash,slot,build):
+        with self.transaction() as db:
+            if db.execute('SELECT 1 FROM cancellations WHERE allocation_id=?',(allocation_id,)).fetchone():
+                raise ProtocolError('ALLOCATION_REVOKED')
+            row=db.execute('SELECT request_hash,descriptor,state FROM preparations WHERE allocation_id=?',(allocation_id,)).fetchone()
+            if row:
+                if row[0]!=request_hash: raise ProtocolError('PREPARATION_IDENTITY_CONFLICT')
+                if row[2]=='STOPPED': raise ProtocolError('ALLOCATION_REVOKED')
+                return dict(json.loads(row[1]),state=row[2])
+            if db.execute("SELECT 1 FROM preparations WHERE slot=? AND state<>'STOPPED'",(slot,)).fetchone():
+                raise ProtocolError('HOST_CAPACITY_EXHAUSTED')
+            descriptor=build(slot)
+            db.execute('INSERT INTO preparations VALUES(?,?,?,?,?)',(allocation_id,request_hash,slot,'PREPARED',canonical(descriptor)))
+            db.execute('UPDATE metadata SET revision=revision+1 WHERE id=1')
+            return dict(descriptor,state='PREPARED')
     def transition(self,allocation_id,state):
         if state not in ('PREPARED','STOPPED'): raise ValueError('Invalid catalog state')
         with self.transaction() as db:

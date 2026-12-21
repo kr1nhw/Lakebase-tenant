@@ -218,6 +218,7 @@ class NativeProtocol(AgentProtocol):
         if self.pg_launch not in ('compute_ctl','postgres'):
             raise RuntimeError('PG_LAUNCH_UNSUPPORTED')
         self.membership_lock=threading.RLock()
+        self._in_flight_namespaces=set()
         self.endpoint_locks=[threading.RLock() for _ in range(LOCK_STRIPES)]
         # A8: telemetry is sampled by its own loop so a slow read can never sit
         # in front of a lifecycle decision.
@@ -241,6 +242,10 @@ class NativeProtocol(AgentProtocol):
                 if row['identity'] != receipt['identity']:
                     raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
                 catalog.transition(key, 'STOPPED')
+        self.provisional_pool=None
+        if self.driver_name=='cgroup' and isinstance(manifest.get('provisional_pool'),dict):
+            from .provisional_pool import ProvisionalPoolManager
+            self.provisional_pool=ProvisionalPoolManager(self)
     @staticmethod
     def _build_driver(manifest,host,locks):
         if driver_name(manifest)!='cgroup':
@@ -329,6 +334,10 @@ class NativeProtocol(AgentProtocol):
                 set(REQUIRED_CONTROLLERS)<=delegated
                 and int(observed['parent_numeric']['memory_max_bytes'] or 0)>=0)
             observed['cell_slice']=dict(path=str(slice_path),delegated=sorted(delegated))
+            if self.provisional_pool is not None:
+                psnap=self.provisional_pool.summary()
+                observed['provisional_budget']=psnap['provisional_budget']
+                observed['provisional']={k:psnap[k] for k in ('enabled','idle_count','provisioning_count','claiming_count','effective_cap','desired_idle','runtime_digest')}
             return observed
         observed=resources(self.manifest['work_root'])
         numeric=observed['parent_numeric']
@@ -374,6 +383,9 @@ class NativeProtocol(AgentProtocol):
             cgroups=Path('/sys/fs/cgroup/lakeon.slice/lakeon-compute.slice')
             if cgroups.exists() and any(path.name not in expected_units for path in cgroups.glob('lakeon-compute-*.service')):
                 raise ProtocolError('UNKNOWN_LOCAL_CGROUP')
+            if self.provisional_pool is not None:
+                expected_namespaces |= self.provisional_pool.active_namespaces()
+            expected_namespaces |= self._in_flight_namespaces
             names={line.split()[0] for line in self.sandbox.host.run(['ip','netns','list']).stdout.splitlines() if line.startswith('lakeon-')}
             if names-expected_namespaces: raise ProtocolError('UNKNOWN_LOCAL_NETWORK_NAMESPACE')
         for row in inventory['allocations']:
@@ -627,7 +639,7 @@ class NativeProtocol(AgentProtocol):
             return dict(api_version=1,status='PREPARED' if receipt is None else 'CANCELLED',receipt=receipt)
 
     def prepare(self,allocation_id,body,peer_check):
-        with self.endpoint_lock(allocation_id), self.membership_lock:
+        with self.endpoint_lock(allocation_id):
             if self.draining: raise ProtocolError('CELL_DRAINING',409)
             return self._prepare(allocation_id,body,peer_check)
     def _prepare(self,allocation_id,body,peer_check):
@@ -689,14 +701,17 @@ class NativeProtocol(AgentProtocol):
             descriptor['execution_ref']=execution_digest(unit)
             descriptor['allocation']['spec_digest']=descriptor['execution_ref']
             return descriptor
-        record = self.journal.inspect(allocation_id)
-        if record and record['state'] in ('REVOKED', 'STOPPED'):
-            raise ProtocolError('ALLOCATION_REVOKED')
-        # A previous daemon version could have released the catalog slot first.
-        # Hold that slot until its journal receipt exists, even across restarts.
-        held = {self.catalog.get(r['identity']['allocation_id'])['slot']
-                for r in self.journal.live_snapshot()['allocations'] if r['state'] == 'REVOKED'}
-        descriptor=self.catalog.reserve(allocation_id,request_hash,self.journal.host.max_slots,build,held)
+        with self.membership_lock:
+            record = self.journal.inspect(allocation_id)
+            if record and record['state'] in ('REVOKED', 'STOPPED'):
+                raise ProtocolError('ALLOCATION_REVOKED')
+            # A previous daemon version could have released the catalog slot first.
+            # Hold that slot until its journal receipt exists, even across restarts.
+            held = {self.catalog.get(r['identity']['allocation_id'])['slot']
+                    for r in self.journal.live_snapshot()['allocations'] if r['state'] == 'REVOKED'}
+            if self.provisional_pool is not None:
+                held |= self.provisional_pool.active_slots()
+            descriptor=self.catalog.reserve(allocation_id,request_hash,self.journal.host.max_slots,build,held)
         authorize()
         if descriptor['state']=='PREPARED':
             # A descriptor outlives the agent that wrote it; repair the cluster
@@ -740,9 +755,10 @@ class NativeProtocol(AgentProtocol):
             self._init_pgdata(launch)
         authorize()
         self.sandbox.prepare(launch.identity,descriptor['slot'],descriptor['pg_port'])
-        authorize()
-        self.catalog.transition(allocation_id,'PREPARED')
-        return self.catalog.get(allocation_id)
+        with self.membership_lock:
+            authorize()
+            self.catalog.transition(allocation_id,'PREPARED')
+            return self.catalog.get(allocation_id)
     def _init_pgdata(self,launch):
         """Create the endpoint's PGDATA once, as the endpoint's own UID.
 
@@ -843,7 +859,9 @@ class NativeProtocol(AgentProtocol):
             peer_check()
             self._check_envelope(body)
             self.draining=True
-            return self._drain_report()
+        if self.provisional_pool is not None:
+            self.provisional_pool.evict_all('draining')
+        return self._drain_report()
 
     def drain_status(self):
         """GET /v1/cell/drain/status: the numbers a preStop hook polls."""
@@ -952,10 +970,180 @@ class NativeProtocol(AgentProtocol):
 
     def cell_status(self):
         """GET /v1/cell/status: operator view of cell session, runtimes, and drain state."""
-        return dict(api_version=1,host=asdict(self.journal.host),session_id=self.session_id,
+        result=dict(api_version=1,host=asdict(self.journal.host),session_id=self.session_id,
                     driver=self.driver_name,pg_launch=self.pg_launch,draining=self.draining,
                     runtimes=sorted((self.manifest.get('runtimes') or {}).keys()),
                     resident_count=len(self.resident_endpoints()))
+        if self.provisional_pool is not None:
+            result['provisional']=self.provisional_pool.summary()
+        return result
+
+    def start_fast(self,allocation_id,body,peer_check):
+        """POST /v1/allocations/{id}/start-fast: bind a uniform provisional slot in one round trip.
+
+        Catalog and AgentJournal are mutated ONLY after migrate_slot + rekey_namespace +
+        POST /configure + READINESS_SQL succeed. Any earlier failure reaps the provisional slot
+        cleanly and returns 502 PROVISIONAL_CLAIM_FAILED so control-plane P0 cold fallback
+        for the same allocation_id succeeds without hitting ALLOCATION_REVOKED.
+        """
+        from .neon import configure_provisional, verify_observation
+        from .protocol import AgentCommand
+        from .readiness import transport
+        if self.draining:
+            raise ProtocolError('CELL_DRAINING',409)
+        if self.provisional_pool is None or not self.provisional_pool.enabled:
+            raise ProtocolError('NO_PROVISIONAL_SLOT',409)
+        try:
+            request=json.loads(body,object_pairs_hook=_object)
+            allowed_keys={'api_version','command_id','issued_at_ms','expires_at_ms','allocation','compute_config','timeout_ms'}
+            required_keys={'api_version','command_id','issued_at_ms','expires_at_ms','allocation','compute_config'}
+            if not isinstance(request,dict) or not required_keys<=set(request)<=allowed_keys or type(request['api_version']) is not int or request['api_version']!=1:
+                raise ValueError()
+            identifier(request['command_id'])
+            timeout_ms=int(request.get('timeout_ms',10000))
+            if not 1000<=timeout_ms<=60000:
+                raise ValueError()
+            runtime_digest=request['compute_config'].get('runtime_digest')
+            if runtime_digest is not None:
+                from .model import digest as _digest
+                _digest(runtime_digest)
+                if runtime_digest not in (self.manifest.get('runtimes') or {}):
+                    raise ValueError('unknown runtime bundle')
+            services=request['compute_config'].get('runtime_services')
+            if 'runtime_services' in request['compute_config']:
+                from .private_launch import service_environment
+                service_environment(services)
+                spec_obj=request['compute_config'].get('spec',{})
+                if bool(services['exporter'])!=bool(spec_obj.get('lakeon_index_export')):
+                    raise ValueError()
+            raw=request['allocation']
+            if 'spec_digest' in raw: raise ValueError()
+            allocation=AllocationSpec(identity=ComputeIdentity(**raw['identity']),spec_digest='0'*64,
+                **{k:v for k,v in raw.items() if k!='identity'})
+            if allocation.identity.allocation_id!=allocation_id: raise ValueError()
+            command=AgentCommand(request['command_id'],'START','0'*64,request['issued_at_ms'],request['expires_at_ms'],allocation)
+            if any(type(request[k]) is not int for k in ('issued_at_ms','expires_at_ms')) or not 0<request['expires_at_ms']-request['issued_at_ms']<=60000:
+                raise ValueError()
+        except (ValueError,KeyError,TypeError):
+            raise ProtocolError('INVALID_START_FAST',400) from None
+        with self.endpoint_lock(allocation_id):
+            peer_check()
+            self.gate.check(command)
+            if not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
+            existing=self.journal.inspect(allocation_id)
+            if existing is not None:
+                if existing['state'] in ('REVOKED','STOPPED'):
+                    raise ProtocolError('ALLOCATION_REVOKED',409)
+                raise ProtocolError('NO_PROVISIONAL_SLOT',409)
+            slot_record=self.provisional_pool.claim(allocation_id,runtime_digest)
+            if slot_record is None:
+                raise ProtocolError('NO_PROVISIONAL_SLOT',409)
+            prov_id=slot_record['prov_id']
+            slot=int(slot_record['slot'])
+            incarnation=slot_record['incarnation']
+            prov_launch,prov_unit=self.provisional_pool.build_prov_unit(prov_id,incarnation,slot,slot_record['runtime_digest'])
+            target_identity=None
+            target_unit=None
+            deadline=time.monotonic()+(timeout_ms/1000.0)
+            try:
+                request_hash=hashlib.sha256(canonical(dict(allocation=raw,compute_config=request['compute_config'])).encode()).hexdigest()
+                descriptor=dict(api_version=1,allocation=asdict(allocation),slot=slot,work_mount_version=1,
+                                pg_host=self.manifest.get('advertise_address') or self.manifest['private_address'],
+                                pg_port=self.manifest['pg_port_base']+slot,
+                                config_digest=hashlib.sha256(canonical(request['compute_config']).encode()).hexdigest())
+                if runtime_digest: descriptor['runtime_digest']=runtime_digest
+                plan=request['compute_config'].get('plan_cu')
+                if plan is not None:
+                    connections=request['compute_config'].get('max_connections',64)
+                    cell_limits(plan,connections)
+                    descriptor['plan_cu']=plan
+                    descriptor['max_connections']=connections
+                settings=request['compute_config'].get('server_settings')
+                if settings:
+                    descriptor['server_settings']=settings
+                if services is not None:
+                    descriptor['services_version']=1
+                    spec_obj=request['compute_config'].get('spec',{})
+                    if spec_obj.get('audit_log_level') in ('Metadata','Hipaa','Extended','Full'):
+                        descriptor['audit_mount_version']=1
+                launch=self.launch(descriptor)
+                target_unit=launch.unit_spec()
+                target_identity=launch.identity
+                descriptor['execution_ref']=execution_digest(target_unit)
+                descriptor['allocation']['spec_digest']=descriptor['execution_ref']
+                original_alloc=AllocationSpec(identity=allocation.identity,**{k:v for k,v in raw.items() if k!='identity'},
+                                              spec_digest=descriptor['execution_ref'])
+                config=configure({k:v for k,v in request['compute_config'].items() if k!='runtime_services'},original_alloc,launch)
+                parent=Path(launch.work_directory).parent
+                if services is not None: atomic_private_json(parent/'services.json',services,launch.uid)
+                atomic_private_json(launch.config_path,config,launch.uid)
+                prov_ns = self.sandbox.names(prov_launch.identity, slot)[0]
+                target_ns = self.sandbox.names(launch.identity, slot)[0]
+                with self.membership_lock:
+                    self._in_flight_namespaces.add(prov_ns)
+                    self._in_flight_namespaces.add(target_ns)
+                try:
+                    # 1. Migrate cgroup + apply target CU limits before POST /configure.
+                    t_start = time.monotonic()
+                    t_p1 = time.monotonic()
+                    self.driver.driver.migrate_slot(prov_unit,target_unit)
+                    phase1_ms = round((time.monotonic() - t_p1) * 1000.0, 2)
+                    # 2. Re-key network namespace, host veth, and nftables vmap.
+                    self.sandbox.rekey_namespace(prov_launch.identity,launch.identity,slot,descriptor['pg_port'])
+                    # 3. Send POST /configure inside the live private netns (ConfigurationRequest = {"spec": ...}).
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0.2: raise NeonError('PG_READY_TIMEOUT')
+                    configure_provisional(target_unit.network_namespace,{'spec': config['spec'], 'compute_ctl_config': config['compute_ctl_config']},external_http_port=55434,timeout_seconds=min(remaining,15.0))
+                    # 4. Wait for PostgreSQL READINESS_SQL and verify tenant/timeline identity.
+                    query,kind=transport(launch,READINESS_SQL,prefer=self.manifest.get('readiness_transport'))
+                    self.readiness_transport=kind
+                    while True:
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:
+                            raise NeonError('PG_READY_TIMEOUT')
+                        if self.driver.driver.inspect(target_unit) is None:
+                            raise NeonError('PG_PROCESS_CHANGED')
+                        try:
+                            observation=query(READINESS_SQL,min(remaining,2.0))
+                        except NeonError as error:
+                            if error.code!='PG_NOT_READY':
+                                raise
+                            time.sleep(min(0.05,max(0.0,deadline-time.monotonic())))
+                            continue
+                        verify_observation(observation,original_alloc,launch)
+                        break
+                    # 5. Atomic commit into Catalog + AgentJournal ONLY after PG is verified ready.
+                    with self.membership_lock:
+                        peer_check()
+                        committed=self.catalog.reserve_at_slot(allocation_id,request_hash,slot,lambda _s: descriptor)
+                        record=self.journal.claim(original_alloc,runtime_digest=runtime_digest)
+                        self.provisional_pool.mark_claimed(prov_id,allocation_id)
+                    bind_ms = int((time.monotonic() - t_start) * 1000)
+                    return dict(
+                        api_version=1,
+                        fast_path=True,
+                        source='provisional',
+                        prov_id=prov_id,
+                        bind_ms=bind_ms,
+                        phase1_ms=phase1_ms,
+                        descriptor={k:v for k,v in committed.items() if k!='audit_mount_version'},
+                        observation=record,
+                        pg=dict(tenant_id=original_alloc.neon_tenant_id,
+                                timeline_id=original_alloc.neon_timeline_id,
+                                mode=original_alloc.mode,
+                                pg_host=launch.routing_host or launch.listen_address,
+                                pg_port=launch.routing_port or launch.pg_port),
+                    )
+                finally:
+                    with self.membership_lock:
+                        self._in_flight_namespaces.discard(prov_ns)
+                        self._in_flight_namespaces.discard(target_ns)
+            except Exception as exc:
+                err_msg = f'{type(exc).__name__}: {exc}'[:240]
+                self.provisional_pool._last_claim_error = err_msg
+                print(f'PROVISIONAL_CLAIM_FAILED alloc={allocation_id} prov={prov_id}: {err_msg}', file=sys.stderr, flush=True)
+                self.provisional_pool.abort_claim(slot_record,target_identity=target_identity,target_unit=target_unit)
+                raise ProtocolError('PROVISIONAL_CLAIM_FAILED',502) from None
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description='Native Lakeon compute host Agent')
@@ -1001,6 +1189,8 @@ def main(argv=None):
         protocol.manifest_path=str(Path(args.manifest).resolve())
         preflight(manifest,host)
         if args.action=='check': return
+        if protocol.provisional_pool is not None:
+            protocol.provisional_pool.start()
         context=server_context(manifest['tls_cert'],manifest['tls_key'],manifest['tls_ca'])
         policy=PeerPolicy(lambda:set(trusted_json(manifest['peer_inventory'])['fingerprints']))
         with AgentHTTPServer((manifest['private_address'],manifest['agent_port']),context,protocol,policy) as server:

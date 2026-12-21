@@ -40,6 +40,7 @@ class NeonLaunch:
     # itself. The production default stays compute_ctl.
     direct_postgres: bool = False
     server_settings: tuple = ()
+    lakebase_mode: bool = False
 
     def __post_init__(self):
         for path in (self.artifacts_directory, self.work_directory, self.config_path):
@@ -93,7 +94,7 @@ class NeonLaunch:
                             self.work_directory, self.limits)
         connstr = f'postgresql://cloud_admin@localhost:{self.pg_port}/postgres?host={self.socket_directory}'
         return UnitSpec(self.identity, self.uid, self.gid, (
-            artifacts+'/bin/compute_ctl', '--dev', '--lakebase-mode', 'false',
+            artifacts+'/bin/compute_ctl', '--dev', '--lakebase-mode', 'true' if self.lakebase_mode else 'false',
             '--pgbin', self.postgres_binary or artifacts+'/v17/bin/postgres', '--pgdata', self.work_directory+'/pgdata',
             '--connstr', connstr, '--compute-id', self.identity.allocation_id,
             '--config', self.config_path, '--external-http-port', str(self.external_http_port),
@@ -247,3 +248,71 @@ def inspect_ready(supervisor, allocation, launch, query, timeout_seconds=2):
     return dict(observation=record,pg=dict(tenant_id=allocation.neon_tenant_id,
                 timeline_id=allocation.neon_timeline_id,mode=allocation.mode,
                 pg_host=launch.routing_host or launch.listen_address,pg_port=launch.routing_port or launch.pg_port))
+
+
+def validate_jwks_file(path):
+    """Validate and load the Compute JWT public JWK/JWKS file before launching provisional slots."""
+    import json
+    from pathlib import Path
+    if not path:
+        raise NeonError('PROVISIONAL_JWKS_INVALID')
+    try:
+        raw = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise NeonError('PROVISIONAL_JWKS_INVALID') from error
+    if isinstance(raw, dict) and isinstance(raw.get('keys'), list) and raw['keys']:
+        keys = raw['keys']
+    elif isinstance(raw, dict) and isinstance(raw.get('kty'), str):
+        keys = [raw]
+    else:
+        raise NeonError('PROVISIONAL_JWKS_INVALID')
+    if any(not isinstance(k, dict) or not isinstance(k.get('kty'), str) for k in keys):
+        raise NeonError('PROVISIONAL_JWKS_INVALID')
+    return {'keys': keys}
+
+
+def empty_compute_config(jwks):
+    """Minimal ComputeConfig for booting compute_ctl into ComputeStatus::Empty."""
+    return {'spec': None, 'compute_ctl_config': {'jwks': jwks}}
+
+
+def wait_empty_ready(netns_path, external_http_port=55434, timeout_seconds=10.0):
+    """Poll GET /status inside a provisional netns until compute_ctl reports Empty."""
+    import json
+    import time
+    from .netns_http import NetnsHttpError, netns_request
+    deadline = time.monotonic() + timeout_seconds
+    last_error = None
+    while time.monotonic() < deadline:
+        remaining = max(0.2, min(1.5, deadline - time.monotonic()))
+        try:
+            status, body = netns_request(netns_path, 'GET', '/status',
+                                         port=external_http_port, timeout=remaining)
+            if status == 200:
+                payload = json.loads(body.decode('utf-8'))
+                if str(payload.get('status', '')).lower() == 'empty':
+                    return payload
+        except (NetnsHttpError, ValueError, KeyError) as error:
+            last_error = error
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    raise NeonError('PROVISIONAL_EMPTY_TIMEOUT') from last_error
+
+
+def configure_provisional(netns_path, config_payload, external_http_port=55434, timeout_seconds=10.0):
+    """Send POST /configure with full ComputeConfig to an Empty compute_ctl inside netns."""
+    import json
+    from .netns_http import NetnsHttpError, netns_request
+    try:
+        status, body = netns_request(netns_path, 'POST', '/configure',
+                                     port=external_http_port, body=config_payload,
+                                     timeout=timeout_seconds)
+    except NetnsHttpError as error:
+        raise NeonError('PROVISIONAL_CONFIGURE_FAILED') from error
+    if status != 200:
+        detail = body.decode('utf-8', 'replace').strip()[:160] if body else ''
+        raise NeonError(f'PROVISIONAL_CONFIGURE_FAILED:HTTP_{status}:{detail}')
+    try:
+        return json.loads(body.decode('utf-8')) if body else {}
+    except ValueError:
+        return {}
+

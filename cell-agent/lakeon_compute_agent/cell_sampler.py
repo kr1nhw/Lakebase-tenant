@@ -100,12 +100,13 @@ def throttled_ratio(sample):
 class Sampler:
     """Background scrape loop over the cell slice."""
 
-    def __init__(self, root=CGROUP_ROOT, interval=DEFAULT_INTERVAL, endpoint_queries=None):
+    def __init__(self, root=CGROUP_ROOT, interval=DEFAULT_INTERVAL, endpoint_queries=None, provisional_metrics_path=None):
         if type(interval) not in (int, float) or not MINIMUM_INTERVAL <= interval <= MAXIMUM_INTERVAL:
             raise ValueError('Bounded sampling interval required')
         self.slice_path = Path(root) / CELL_SLICE
         self.interval = float(interval)
         self.endpoint_queries = endpoint_queries
+        self.provisional_metrics_path = Path(provisional_metrics_path) if provisional_metrics_path else Path('/var/lib/lakebase-cell/data/state/provisional_metrics.json')
         self._snapshot = dict(observed_at_ms=0, endpoints={}, cell={})
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -146,6 +147,11 @@ class Sampler:
                         sample['active_queries'] = active
                         cell['n_active_queries'] += active
         observed = dict(observed_at_ms=int(time.time() * 1000), endpoints=endpoints, cell=cell)
+        if self.provisional_metrics_path and self.provisional_metrics_path.is_file():
+            try:
+                observed['provisional'] = json.loads(self.provisional_metrics_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                pass
         with self._lock:
             self._snapshot = observed
         return observed
@@ -213,6 +219,23 @@ def exposition(snapshot):
     emit('endpoint_memory_current_bytes', 'Total memory charged to the endpoint.', 'gauge', current)
     emit('endpoint_pids_current', 'Tasks currently in the endpoint subtree.', 'gauge', pids)
     emit('endpoint_memory_events', 'memory.events counters per endpoint (high, max, oom, oom_kill).', 'counter', memory_events)
+    prov = snapshot.get('provisional')
+    if isinstance(prov, dict):
+        emit('cell_provisional_slots', 'Current provisional pool slots by state.', 'gauge', [
+            ({'state': 'idle'}, int(prov.get('idle_count', 0))),
+            ({'state': 'provisioning'}, int(prov.get('provisioning_count', 0))),
+            ({'state': 'claiming'}, int(prov.get('claiming_count', 0))),
+        ])
+        emit('cell_provisional_effective_cap', 'Cell-autonomous effective cap on idle provisional slots.', 'gauge',
+             [({}, int(prov.get('effective_cap', 0)))])
+        pbudget = prov.get('provisional_budget') or {}
+        emit('cell_provisional_allocatable_buffer_bytes', 'Allocatable memory buffer inside resident_budget.', 'gauge',
+             [({}, int(pbudget.get('allocatable_buffer_bytes', 0)))])
+        emit('cell_provisional_stuck_claiming_reclaimed_total', 'Stuck CLAIMING provisional slots forcibly reaped.', 'counter',
+             [({}, int(prov.get('stuck_claiming_reclaimed_total', 0)))])
+        evictions = prov.get('evictions_by_reason') or {}
+        emit('cell_provisional_evictions_total', 'Provisional pool evictions by reason.', 'counter',
+             [({'reason': k}, int(v)) for k, v in sorted(evictions.items())])
     body = '\n'.join(lines) + '\n'
     return body[:MAXIMUM_BODY]
 

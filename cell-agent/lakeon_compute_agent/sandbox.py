@@ -382,8 +382,9 @@ class Sandbox:
             raise DriverError('IPV6_DEFAULT_DENIAL_UNVERIFIED') from None
 
     def rules(self,script):
-        result=subprocess.run(['nft','-f','-'],input=script,text=True,capture_output=True,timeout=10)
-        if result.returncode: raise DriverError('NETWORK_RULE_INSTALL_FAILED')
+        with _TABLE_LOCK:
+            result=subprocess.run(['nft','-f','-'],input=script,text=True,capture_output=True,timeout=10)
+            if result.returncode: raise DriverError('NETWORK_RULE_INSTALL_FAILED')
     def conntrack_entries(self,address):
         """Live conntrack entries sourced from one endpoint address (D-NET-3)."""
         result=self.host.run(['conntrack','-L','-s',address],check=False)
@@ -425,8 +426,99 @@ class Sandbox:
         self.conntrack_flush(address)
         return dict(namespace=ns,veth=veth,address=address,
                     process_absent=True,network_absent=True,conntrack_absent=True)
+    def rekey_namespace(self,old_identity,new_identity,slot,port):
+        """Re-key a live provisional slot's netns, host veth, and nftables entries to a tenant identity.
+
+        Because slot (and therefore address and port) stays identical, the process inside the
+        network namespace keeps its peer interface, IP, and loopback untouched while the host-side
+        netns handle, veth name, and nftables vmap entries match the claimed tenant identity.
+        """
+        old_ns,old_veth,_,old_table,address=self.names(old_identity,slot)
+        new_ns,new_veth,_,new_table,new_address=self.names(new_identity,slot)
+        if address!=new_address:
+            raise DriverError('NETWORK_REKEY_ADDRESS_MISMATCH')
+        old_path='/run/netns/'+old_ns
+        new_path='/run/netns/'+new_ns
+        run=self.host.run
+        # 1. Bind-mount the live nsfs at the new netns path, then unmount/unlink the old handle.
+        if old_ns!=new_ns:
+            if not self.namespace_in_view(old_path):
+                raise DriverError('NETWORK_REKEY_SOURCE_MISSING')
+            if self.namespace_in_view(new_path):
+                raise DriverError('NETWORK_REKEY_TARGET_EXISTS')
+            fd=os.open(new_path,os.O_CREAT|os.O_WRONLY,0o444)
+            os.close(fd)
+            try:
+                run(['mount','--bind',old_path,new_path])
+            except BaseException:
+                try: os.unlink(new_path)
+                except OSError: pass
+                raise
+            run(['umount',old_path],check=False)
+            try: os.unlink(old_path)
+            except OSError: pass
+        # 2. Rename host veth (requires down -> rename -> up -> restore host route).
+        if old_veth!=new_veth:
+            run(['ip','link','set',old_veth,'down'])
+            run(['ip','link','set',old_veth,'name',new_veth])
+            run(['ip','link','set',new_veth,'up'])
+            run(['ip','route','replace',address+'/32','dev',new_veth])
+        # 3. Re-key nftables entries.
+        if self.layout=='vmap':
+            self.shared_table()
+            old_chain=self.endpoint_chain(old_veth)
+            new_chain=self.endpoint_chain(new_veth)
+            run(['nft','delete','element','ip',SHARED_TABLE,'fwd_map','{','"'+old_veth+'"','}'],check=False)
+            run(['nft','delete','chain','ip',SHARED_TABLE,old_chain],check=False)
+            lines=[f'table ip {SHARED_TABLE} {{','  chain '+new_chain+' {']
+            for rule in self.manifest['egress']:
+                lines.append(f'    meta l4proto {rule["protocol"]} '
+                             f'ct original ip daddr {rule["address"]} ct original proto-dst {rule["port"]} accept;')
+            lines.extend(['  }','}',
+                          f'add element ip {SHARED_TABLE} fwd_map {{ "{new_veth}" : jump {new_chain} }}'])
+            self.rules('\n'.join(lines))
+        else:
+            for family in ('ip','ip6'):
+                run(['nft','delete','table',family,old_table],check=False)
+            self.rules(f'''table ip6 {new_table} {{
+              chain input {{ type filter hook input priority -20; policy accept; iifname "{new_veth}" drop; }}
+              chain output {{ type filter hook output priority -20; policy accept; oifname "{new_veth}" drop; }}
+              chain forward {{ type filter hook forward priority -20; policy accept; iifname "{new_veth}" drop; oifname "{new_veth}" drop; }}
+            }}''')
+            self.verify_ipv6(new_table,new_veth)
+            sources=', '.join(self.manifest['pg_sources'])
+            host=self.manifest['private_address']
+            egress=[f'iifname "{new_veth}" meta l4proto {rule["protocol"]} '
+                    f'ct original ip daddr {rule["address"]} ct original proto-dst {rule["port"]} accept;'
+                    for rule in self.manifest['egress']]
+            lines=[f'table ip {new_table} {{']
+            for header,rules in (
+                ('chain prerouting { type nat hook prerouting priority -100; policy accept;',
+                 [f'ip daddr {host} ip saddr {{ {sources} }} tcp dport {port} dnat to {address}:55433;']),
+                ('chain output_nat { type nat hook output priority -100; policy accept;',
+                 [f'ip daddr {host} ip saddr {{ {sources} }} tcp dport {port} dnat to {address}:55433;']),
+                ('chain output { type filter hook output priority -10; policy accept;',
+                 [f'ip daddr {address} ip saddr {{ {sources} }} tcp dport 55433 accept;',
+                  f'ip daddr {address} drop;']),
+                ('chain input { type filter hook input priority -10; policy accept;',
+                 [f'iifname "{new_veth}" ct state established,related accept;',
+                  f'iifname "{new_veth}" drop;']),
+                ('chain forward { type filter hook forward priority -10; policy accept;',
+                 [f'oifname "{new_veth}" ct state established,related accept;',
+                  f'iifname "{new_veth}" ct state established,related accept;',
+                  f'oifname "{new_veth}" ip saddr {{ {sources} }} tcp dport 55433 accept;'] + egress +
+                 [f'iifname "{new_veth}" drop;',f'oifname "{new_veth}" drop;']),
+                ('chain postrouting { type nat hook postrouting priority 100; policy accept;',
+                 [f'ip saddr {address} masquerade;'])):
+                lines.append('  '+header)
+                lines.extend('    '+rule for rule in rules)
+                lines.append('  }')
+            lines.append('}')
+            self.rules('\n'.join(lines))
+        return dict(namespace=new_ns,veth=new_veth,address=address)
+
     def unit(self,launch,slot,rootfs,*,private_work_mount=False,private_audit_mounts=False,
-             runtime_bundle=''):
+             runtime_bundle='',extra_env=()):
         ns,*_=self.names(launch.identity,slot)
         unit=launch.unit_spec()
         # Older descriptors must reproduce their original unit digest for exact stop.
@@ -444,6 +536,9 @@ class Sandbox:
             audit_mounts = ('--perms','0700','--size','1048576','--tmpfs','/etc/rsyslog.d',
                             '--perms','0700','--size','1048576','--tmpfs','/run/rsyslogd')
             path += ':/usr/sbin'
+        extra_env_args = ()
+        for k, v in extra_env:
+            extra_env_args += ('--setenv', str(k), str(v))
         # No --die-with-parent: that sets PR_SET_PDEATHSIG, which would kill every
         # running postmaster the moment the cell-agent re-execs itself for a hot
         # reload (G0.14). Leak protection comes from the endpoint's own cgroup
@@ -463,6 +558,8 @@ class Sandbox:
               + ('--setenv','PATH',path,
                  '--setenv','LD_LIBRARY_PATH',launch.artifacts_directory+'/lib:'+launch.artifacts_directory+'/v17/lib',
                  '--setenv','HOME','/nonexistent',
-                 '--setenv','TOKIO_WORKER_THREADS','2','--')
+                 '--setenv','TOKIO_WORKER_THREADS','2')
+              + extra_env_args
+              + ('--',)
               + unit.argv)
         return replace(unit,argv=argv,network_namespace='/run/netns/'+ns,slice_name='lakeon-compute.slice')

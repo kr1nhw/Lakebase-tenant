@@ -173,7 +173,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if requested is not None and requested!=[getattr(self.server.protocol,'session_id',None)]:
                     raise ProtocolError('AGENT_SESSION_CHANGED')
             self.server.peer_policy.check(der,certificate)
-            match=re.fullmatch(r'/v1/allocations/([A-Za-z0-9_.:-]{1,128})(/stop|/ready|/prepare|/prepared|/cancel-unprepared)?',self.path)
+            match=re.fullmatch(r'/v1/allocations/([A-Za-z0-9_.:-]{1,128})(/stop|/ready|/prepare|/prepared|/cancel-unprepared|/start-fast)?',self.path)
             endpoint=re.fullmatch(r'/v1/endpoints/([A-Za-z0-9_.:-]{1,128})/(hibernate|reconfigure)',self.path)
             if self.command=='GET':
                 self._finish_ingress()
@@ -241,6 +241,8 @@ class _Handler(BaseHTTPRequestHandler):
                     value=self.server.protocol.cancel_unprepared(match[1],body,peer_check)
                 elif match[2]=='/prepare':
                     value=self.server.protocol.prepare(match[1],body,peer_check)
+                elif match[2]=='/start-fast':
+                    value=self.server.protocol.start_fast(match[1],body,peer_check)
                 elif match[2]=='/prepared':raise ProtocolError('ENDPOINT_NOT_FOUND',404)
                 else:
                     action='START' if self.command=='PUT' else ('READY' if match[2]=='/ready' else 'STOP')
