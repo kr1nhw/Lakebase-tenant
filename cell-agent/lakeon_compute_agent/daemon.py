@@ -313,7 +313,7 @@ class NativeProtocol(AgentProtocol):
                     # retry after either commit returns the same journal receipt.
                     self.catalog.transition(allocation_id, 'STOPPED')
                 return result
-    def resource_snapshot(self):
+    def resource_snapshot(self, include_provisional=True):
         if self.driver_name=='cgroup':
             # The cell's own budget, not a 7-CPU host partition (A1). In a Pod
             # the budget is the container's memory.max; on a bare host there is
@@ -334,7 +334,7 @@ class NativeProtocol(AgentProtocol):
                 set(REQUIRED_CONTROLLERS)<=delegated
                 and int(observed['parent_numeric']['memory_max_bytes'] or 0)>=0)
             observed['cell_slice']=dict(path=str(slice_path),delegated=sorted(delegated))
-            if self.provisional_pool is not None:
+            if include_provisional and self.provisional_pool is not None:
                 psnap=self.provisional_pool.summary()
                 observed['provisional_budget']=psnap['provisional_budget']
                 observed['provisional']={k:psnap[k] for k in ('enabled','idle_count','provisioning_count','claiming_count','effective_cap','desired_idle','runtime_digest')}
@@ -345,7 +345,7 @@ class NativeProtocol(AgentProtocol):
         return observed
     def pressure_safe(self):
         try:
-            observed=self.resource_snapshot()
+            observed=self.resource_snapshot(include_provisional=False)
             return (observed['parent_numeric']['placement_safe'] and observed['memory']['MemAvailable']>=512*1024**2
                     and observed['disk_available_bytes']>=self.manifest['minimum_free_disk_bytes']
                     and observed['psi']['memory'].get('full',{}).get('avg10',100)<10)
