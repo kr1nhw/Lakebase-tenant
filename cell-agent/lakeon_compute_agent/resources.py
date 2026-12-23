@@ -20,8 +20,13 @@ CPU_PERIOD_US = 100000
 DEFAULT_CPU_HEADROOM = Fraction(1, 5)
 DEFAULT_MEMORY_HEADROOM = Fraction(1, 5)
 # §5.3: memory.low / memory.high / memory.max per CU, plus the pids budget.
+# Small fractional plans (e.g. 0.25cu) still pay a fixed baseline for compute_ctl +
+# postgres + extension startup (~55-80 MiB RSS with swap disabled); enforce a 96 MiB
+# memory.high floor (bounded by memory.max) so fractional endpoints never hit cgroup v2
+# memory.high throttling during normal operation.
 MEMORY_LOW_PER_CU = 96 * MIB
 MEMORY_HIGH_PER_CU = 192 * MIB
+MEMORY_HIGH_MIN_BYTES = 96 * MIB
 MEMORY_MAX_PER_CU = 2 * GIB
 PIDS_BASE = 8
 PIDS_PER_CONNECTION = 3
@@ -142,12 +147,12 @@ def cell_limits(plan_cu, max_connections, *, cpu_headroom=DEFAULT_CPU_HEADROOM,
                 memory_headroom=DEFAULT_MEMORY_HEADROOM):
     """Derive one endpoint's hard ceilings from its purchased plan (§5.3).
 
-    cpu.max          = (1 + x) x plan_cu        -> cpu_max_millis
+    cpu.max          = (1 + x) x plan_cu                     -> cpu_max_millis
     cpu.weight       = 100 x plan_cu
-    memory.low       = 96 MiB x plan_cu         -> memory_min_bytes
-    memory.high      = 192 MiB x plan_cu
+    memory.low       = 96 MiB x plan_cu                      -> memory_min_bytes
+    memory.high      = max(96 MiB, 192 MiB x plan_cu)        (capped at memory.max)
     memory.max       = (1 + x_m) x 2 GiB x plan_cu
-    pids.max         = 8 + 3 x max_connections  -> tasks_max
+    pids.max         = 8 + 3 x max_connections               -> tasks_max
     """
     plan = _rational(plan_cu, 'plan_cu')
     x_cpu = _rational(cpu_headroom, 'cpu_headroom')
@@ -156,14 +161,23 @@ def cell_limits(plan_cu, max_connections, *, cpu_headroom=DEFAULT_CPU_HEADROOM,
             or not 1 <= max_connections <= 4096:
         raise ValueError('Invalid max_connections')
     weight = int(CPU_WEIGHT_PER_CU * plan + Fraction(1, 2))
+    # cgroup v2 rounds byte limits down to the page size; derive the same
+    # value here so the kernel readback is an exact equality, not a guess.
+    memory_max_bytes = _page_aligned(_rounded((1 + x_mem) * MEMORY_MAX_PER_CU * plan))
+    memory_high_bytes = min(
+        memory_max_bytes,
+        max(_page_aligned(MEMORY_HIGH_MIN_BYTES), _page_aligned(_rounded(MEMORY_HIGH_PER_CU * plan))),
+    )
+    memory_min_bytes = min(
+        memory_high_bytes,
+        _page_aligned(_rounded(MEMORY_LOW_PER_CU * plan)),
+    )
     return ResourceLimits(
         cpu_max_millis=_rounded((1 + x_cpu) * plan * 1000),
-        # cgroup v2 rounds byte limits down to the page size; derive the same
-        # value here so the kernel readback is an exact equality, not a guess.
-        memory_high_bytes=_page_aligned(_rounded(MEMORY_HIGH_PER_CU * plan)),
-        memory_max_bytes=_page_aligned(_rounded((1 + x_mem) * MEMORY_MAX_PER_CU * plan)),
+        memory_high_bytes=memory_high_bytes,
+        memory_max_bytes=memory_max_bytes,
         tasks_max=PIDS_BASE + PIDS_PER_CONNECTION * max_connections,
-        memory_min_bytes=_page_aligned(_rounded(MEMORY_LOW_PER_CU * plan)),
+        memory_min_bytes=memory_min_bytes,
         cpu_weight=max(CPU_WEIGHT_MIN, min(CPU_WEIGHT_MAX, weight)))
 
 

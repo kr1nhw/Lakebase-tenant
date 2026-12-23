@@ -1136,10 +1136,33 @@ class NativeProtocol(AgentProtocol):
                     self._in_flight_namespaces.add(prov_ns)
                     self._in_flight_namespaces.add(target_ns)
                 try:
-                    # 1. Migrate cgroup + apply target CU limits before POST /configure.
+                    # 1. Migrate cgroup. For fractional plans (< 1cu), apply a temporary 1cu
+                    # startup boost during POST /configure + READINESS_SQL and tighten back
+                    # to target_unit.limits immediately before committing to Catalog/Journal.
                     t_start = time.monotonic()
                     t_p1 = time.monotonic()
-                    self.driver.driver.migrate_slot(prov_unit,target_unit)
+                    boost_limits = cell_limits('1', descriptor.get('max_connections', 64))
+                    startup_boosted = (
+                        not target_unit.limits.allowed_cpus
+                        and (
+                            target_unit.limits.cpu_max_millis < boost_limits.cpu_max_millis
+                            or target_unit.limits.memory_high_bytes < boost_limits.memory_high_bytes
+                        )
+                    )
+                    if startup_boosted:
+                        startup_limits = ResourceLimits(
+                            cpu_max_millis=max(target_unit.limits.cpu_max_millis, boost_limits.cpu_max_millis),
+                            memory_high_bytes=max(target_unit.limits.memory_high_bytes, boost_limits.memory_high_bytes),
+                            memory_max_bytes=max(target_unit.limits.memory_max_bytes, boost_limits.memory_max_bytes),
+                            tasks_max=max(target_unit.limits.tasks_max, boost_limits.tasks_max),
+                            memory_min_bytes=max(target_unit.limits.memory_min_bytes, boost_limits.memory_min_bytes),
+                            allowed_cpus=target_unit.limits.allowed_cpus,
+                            cpu_weight=max(target_unit.limits.cpu_weight or 0, boost_limits.cpu_weight or 0) or None,
+                        )
+                        active_unit = replace(target_unit, limits=startup_limits)
+                    else:
+                        active_unit = target_unit
+                    self.driver.driver.migrate_slot(prov_unit, active_unit)
                     phase1_ms = round((time.monotonic() - t_p1) * 1000.0, 2)
                     # 2. Skip netns/veth/nft rekey when pre-provisioned via net_key (0 ms, 0 forks).
                     t_rekey = time.monotonic()
@@ -1165,7 +1188,7 @@ class NativeProtocol(AgentProtocol):
                         remaining=deadline-time.monotonic()
                         if remaining<=0:
                             raise NeonError('PG_READY_TIMEOUT')
-                        if self.driver.driver.inspect(target_unit) is None:
+                        if self.driver.driver.inspect(active_unit) is None:
                             raise NeonError('PG_PROCESS_CHANGED')
                         try:
                             observation=query(READINESS_SQL,min(remaining,2.0))
@@ -1176,6 +1199,10 @@ class NativeProtocol(AgentProtocol):
                             continue
                         verify_observation(observation,original_alloc,launch)
                         break
+                    # 4b. Tighten temporary 1cu startup boost back to the purchased plan ceilings.
+                    if startup_boosted:
+                        self.driver.driver.update_limits_phase1(target_unit, target_unit.limits)
+                        self.driver.driver.update_limits_phase2(target_unit, target_unit.limits)
                     # 5. Atomic commit into Catalog + AgentJournal ONLY after PG is verified ready.
                     with self.membership_lock:
                         peer_check()
@@ -1190,6 +1217,7 @@ class NativeProtocol(AgentProtocol):
                         source='provisional',
                         prov_id=prov_id,
                         net_preprovisioned=bool(net_key),
+                        startup_boosted=startup_boosted,
                         bind_ms=bind_ms,
                         phase1_ms=phase1_ms,
                         rekey_ms=rekey_ms,

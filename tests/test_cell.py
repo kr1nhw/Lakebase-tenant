@@ -38,15 +38,19 @@ class CellLimitsTest(unittest.TestCase):
 
     def test_fractional_plan_scales_every_knob_together(self):
         quarter = cell_limits(0.25, 6)
+        half = cell_limits(0.5, 6)
         whole = cell_limits(1, 6)
         self.assertEqual(300, quarter.cpu_max_millis)
         self.assertEqual(25, quarter.cpu_weight)
         self.assertEqual(8 + 3 * 6, quarter.tasks_max, 'pids follows connections, not the plan')
-        # Byte budgets scale with the plan up to the page-size rounding the
-        # kernel itself applies.
-        for name in ('memory_high_bytes', 'memory_max_bytes', 'memory_min_bytes'):
+        # memory.max and memory.low scale linearly with the plan up to kernel page alignment.
+        for name in ('memory_max_bytes', 'memory_min_bytes'):
             self.assertLessEqual(abs(getattr(quarter, name) * 4 - getattr(whole, name)), 4 * PAGE_SIZE,
                                  name)
+        # memory.high enforces a 96 MiB floor so 0.25cu endpoints never hit cgroup v2 throttling.
+        self.assertEqual(96 * MIB, quarter.memory_high_bytes)
+        self.assertEqual(96 * MIB, half.memory_high_bytes)
+        self.assertEqual(192 * MIB, whole.memory_high_bytes)
 
     def test_every_derived_byte_limit_is_page_aligned_for_exact_readback(self):
         for plan in (0.25, 0.5, 1, 2, 4, 16):

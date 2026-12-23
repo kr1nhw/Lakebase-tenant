@@ -183,6 +183,134 @@ class P02OptimizationTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_memory_high_floor_and_cap_for_fractional_plans(self):
+        from lakeon_compute_agent.resources import MEMORY_HIGH_MIN_BYTES, MIB, cell_limits
+        self.assertEqual(96 * MIB, MEMORY_HIGH_MIN_BYTES)
+        q = cell_limits('0.25', 64)
+        self.assertEqual(96 * MIB, q.memory_high_bytes)
+        self.assertLessEqual(q.memory_min_bytes, q.memory_high_bytes)
+        self.assertLessEqual(q.memory_high_bytes, q.memory_max_bytes)
+        # Tiny hypothetical plan still respects memory.low <= memory.high <= memory.max.
+        tiny = cell_limits('0.01', 6)
+        self.assertEqual(tiny.memory_max_bytes, tiny.memory_high_bytes)
+        self.assertLessEqual(tiny.memory_min_bytes, tiny.memory_high_bytes)
+
+    def test_start_fast_boosts_fractional_plan_and_tightens_after_readiness(self):
+        from types import SimpleNamespace
+        from lakeon_compute_agent.daemon import NativeProtocol
+        from lakeon_compute_agent.resources import cell_limits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / 'work'
+            work_root.mkdir(mode=0o711)
+            (work_root / '0' / 'work').mkdir(parents=True)
+            manifest = dict(
+                driver='cgroup',
+                work_root=str(work_root),
+                runtime_rootfs=str(root),
+                runtime_artifacts='/opt/runtime',
+                subnet='10.252.2.0/23',
+                pg_sources=['10.42.0.1/32'],
+                dns_servers=['10.43.0.10'],
+                egress=[dict(address='10.43.0.10', protocol=p, port=53) for p in ('udp', 'tcp')],
+                private_address='10.43.49.22',
+                pg_port_base=20000,
+                uid_base=200000,
+                compute_cpus=[0, 1, 2, 3, 4, 5, 6],
+                nft_layout='vmap',
+                host=dict(max_slots=64),
+            )
+            proto = object.__new__(NativeProtocol)
+            proto.draining = False
+            proto.driver_name = 'cgroup'
+            proto.pg_launch = 'compute_ctl'
+            proto.manifest = manifest
+            proto.membership_lock = threading.RLock()
+            proto._in_flight_namespaces = set()
+            proto._inventory_cache = None
+            proto.endpoint_locks = [threading.RLock()]
+            proto.sandbox = Sandbox(manifest)
+            proto.pressure_safe = lambda: True
+            proto.gate = SimpleNamespace(check=lambda cmd: None)
+            host = HostIdentity('cell-m', 'boot-1', 1, 'overcommitted', 'cell-p0-v1', 64)
+            proto.journal = SimpleNamespace(
+                host=host,
+                inspect=lambda _id: None,
+                claim=lambda alloc, runtime_digest=None: {'state': 'STARTING', 'identity': {'allocation_id': alloc.identity.allocation_id}},
+            )
+            proto.catalog = SimpleNamespace(
+                reserve_at_slot=lambda alloc_id, req_hash, slot, builder: builder(slot),
+            )
+
+            events = []
+            fake_cgroup_driver = SimpleNamespace(
+                migrate_slot=lambda prov_u, target_u: events.append(('migrate', target_u.limits.cpu_max_millis, target_u.limits.memory_high_bytes)),
+                inspect=lambda u: events.append(('inspect', u.limits.cpu_max_millis, u.limits.memory_high_bytes)) or {'pid': 123},
+                update_limits_phase1=lambda u, lim: events.append(('p1', lim.cpu_max_millis, lim.memory_high_bytes)),
+                update_limits_phase2=lambda u, lim: events.append(('p2', lim.cpu_max_millis, lim.memory_high_bytes)),
+            )
+            proto.driver = SimpleNamespace(driver=fake_cgroup_driver)
+
+            prov_ident = ComputeIdentity('prov-1', 'inc-p1', 'cell-m', 'boot-1', 1)
+            net_key = 'slot:boot-1:0:prov-1'
+            prov_launch = SimpleNamespace(identity=prov_ident)
+            prov_unit = SimpleNamespace(identity=prov_ident)
+            proto.provisional_pool = SimpleNamespace(
+                enabled=True,
+                claim=lambda alloc_id, rd: {'prov_id': 'prov-1', 'slot': 0, 'incarnation': 'inc-p1', 'runtime_digest': None, 'net_key': net_key},
+                build_prov_unit=lambda pid, inc, slot, rd, net_key=None: (prov_launch, prov_unit),
+                mark_claimed=lambda pid, alloc_id: events.append(('claimed', pid, alloc_id)),
+                abort_claim=lambda *a, **kw: events.append(('abort',)),
+            )
+
+            now_ms = int(time.time() * 1000)
+            body = json.dumps(dict(
+                api_version=1,
+                command_id='cmd-boost-1',
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + 30000,
+                allocation=dict(
+                    identity=dict(
+                        allocation_id='alloc-q1',
+                        incarnation='inc-q1',
+                        host_id='cell-m',
+                        boot_id='boot-1',
+                        agent_epoch=1,
+                    ),
+                    neon_tenant_id='a' * 32,
+                    neon_timeline_id='b' * 32,
+                    mode='PRIMARY',
+                    owner_id='owner-q1',
+                    compute_class='overcommitted',
+                    policy_version='cell-p0-v1',
+                ),
+                compute_config=dict(
+                    plan_cu='0.25',
+                    max_connections=64,
+                    spec=dict(mode='Primary', cluster=dict(settings=[])),
+                ),
+            ))
+
+            with patch('lakeon_compute_agent.daemon.configure', return_value={'spec': {}, 'compute_ctl_config': {}}), \
+                 patch('lakeon_compute_agent.daemon.atomic_private_json'), \
+                 patch('lakeon_compute_agent.neon.configure_provisional', side_effect=lambda *a, **kw: events.append(('configure',))), \
+                 patch('lakeon_compute_agent.readiness.transport', return_value=(lambda sql, t: {'ok': True}, 'unix')), \
+                 patch('lakeon_compute_agent.neon.verify_observation'):
+                res = proto.start_fast('alloc-q1', body, lambda: None)
+
+            self.assertTrue(res['startup_boosted'])
+            expected_q = cell_limits('0.25', 64)
+            expected_1 = cell_limits('1', 64)
+            self.assertEqual([
+                ('migrate', expected_1.cpu_max_millis, expected_1.memory_high_bytes),
+                ('configure',),
+                ('inspect', expected_1.cpu_max_millis, expected_1.memory_high_bytes),
+                ('p1', expected_q.cpu_max_millis, expected_q.memory_high_bytes),
+                ('p2', expected_q.cpu_max_millis, expected_q.memory_high_bytes),
+                ('claimed', 'prov-1', 'alloc-q1'),
+            ], events)
+
 
 if __name__ == '__main__':
     unittest.main()
