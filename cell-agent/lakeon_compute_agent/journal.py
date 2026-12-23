@@ -13,11 +13,6 @@ import stat
 
 from .model import AllocationSpec, ComputeIdentity, HostIdentity, canonical, digest, identifier
 
-# STARTING -> REVOKED -> STOPPED is the allocation lifecycle. A cell additionally
-# parks endpoints without releasing them: HIBERNATED keeps PGDATA and the LFC
-# directory on node-local storage so the next STARTING reuses them in place, and
-# SUSPENDED has cleared that local state (the endpoint survives only in the
-# pageserver) without writing a revocation tombstone.
 STATE_CLAUSE = "CHECK(state IN ('STARTING','REVOKED','STOPPED','HIBERNATED','SUSPENDED'))"
 EVIDENCE_CLAUSE = ("CHECK(state NOT IN ('STOPPED','HIBERNATED','SUSPENDED')"
                    " OR evidence_digest IS NOT NULL)")
@@ -91,7 +86,6 @@ class AgentJournal:
                 connection.execute('COMMIT')
             cls._sync_directory(path.parent)
         except (sqlite3.Error, OSError) as error:
-            # Do not delete/recreate a partially initialized journal after a crash.
             raise JournalError('JOURNAL_UNAVAILABLE') from error
 
     def __init__(self, path, host):
@@ -99,27 +93,19 @@ class AgentJournal:
             raise ValueError('Host identity required')
         self.path = Path(path)
         self.host = host
-        with self._transaction() as connection:
+        with self._transaction(full_verify=True, verify_live=False) as connection:
             self._evolve(connection)
-            # One-time schema evolution at open, outside periodic command paths.
             connection.execute("CREATE INDEX IF NOT EXISTS journal_live ON allocations(id) WHERE state<>'STOPPED'")
 
     @staticmethod
     def _evolve(connection):
-        """Widen the state CHECK in place so older journals can park endpoints.
-
-        SQLite cannot alter a CHECK constraint, so the table is rebuilt inside
-        the open IMMEDIATE transaction. Rows are copied verbatim: a journal that
-        only ever saw STARTING/REVOKED/STOPPED reopens byte-identical.
-        """
+        """Widen the state CHECK in place so older journals can park endpoints."""
         row = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='allocations'").fetchone()
         if row is None or row['sql'] is None:
             return
         if 'HIBERNATED' in row['sql'] and 'runtime_digest' in row['sql']:
             return
-        # A5 also adds runtime_digest (the PG read-only runtime an endpoint was
-        # started on), so the rebuild covers both evolutions in one transaction.
         columns = {info[1] for info in connection.execute('PRAGMA table_info(allocations)')}
         carried = 'runtime_digest' if 'runtime_digest' in columns else 'NULL'
         connection.execute('DROP TABLE IF EXISTS allocations_evolving')
@@ -151,7 +137,7 @@ class AgentJournal:
             os.close(fd)
 
     @contextmanager
-    def _transaction(self, full_verify=True):
+    def _transaction(self, full_verify=False, verify_live=True):
         self._safe_parent(self.path)
         try:
             info = self.path.lstat()
@@ -166,7 +152,6 @@ class AgentJournal:
                                          timeout=5, isolation_level=None)
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA synchronous=FULL')
-            connection.execute('PRAGMA fullfsync=ON')
             connection.execute('BEGIN IMMEDIATE')
             if full_verify and [row[0] for row in connection.execute('PRAGMA integrity_check')] != ['ok']:
                 raise JournalError('JOURNAL_UNAVAILABLE')
@@ -180,13 +165,18 @@ class AgentJournal:
             if full_verify:
                 for allocation in connection.execute('SELECT * FROM allocations'):
                     self._validate_row(allocation, row['revision'])
+            elif verify_live:
+                for allocation in connection.execute(
+                        "SELECT * FROM allocations INDEXED BY journal_live WHERE state<>'STOPPED' ORDER BY id LIMIT ?",
+                        (self.host.max_slots + 1,)):
+                    self._validate_row(allocation, row['revision'])
             yield connection
             connection.execute('COMMIT')
         except sqlite3.Error as error:
             raise JournalError('JOURNAL_UNAVAILABLE') from error
         finally:
             if connection is not None:
-                connection.close()  # Any failed transaction is rolled back, never auto-committed.
+                connection.close()
 
     def _check_identity(self, identity):
         if not isinstance(identity, ComputeIdentity):
@@ -208,8 +198,6 @@ class AgentJournal:
                 digest(row['evidence_digest'])
             elif row['evidence_digest'] is not None:
                 raise ValueError('Premature stop evidence')
-            # A journal opened from a pre-A5 schema has no column yet: the
-            # rebuild in _evolve adds it, and validation runs before that.
             if _runtime_digest(row) is not None:
                 digest(_runtime_digest(row))
             if row['spec_json'] is None:
@@ -232,9 +220,12 @@ class AgentJournal:
         connection.execute('UPDATE metadata SET revision=revision+1 WHERE id=1')
         return connection.execute('SELECT revision FROM metadata WHERE id=1').fetchone()['revision']
 
-    @staticmethod
-    def _get(connection, allocation_id):
-        return connection.execute('SELECT * FROM allocations WHERE id=?', (allocation_id,)).fetchone()
+    def _get(self, connection, allocation_id):
+        row = connection.execute('SELECT * FROM allocations WHERE id=?', (allocation_id,)).fetchone()
+        if row is not None:
+            rev = connection.execute('SELECT revision FROM metadata WHERE id=1').fetchone()['revision']
+            self._validate_row(row, rev)
+        return row
 
     @staticmethod
     def _result(row):
@@ -266,14 +257,9 @@ class AgentJournal:
                 if row['state'] in ('REVOKED', 'STOPPED'):
                     raise JournalError('ALLOCATION_REVOKED')
                 if row['state'] in ('HIBERNATED', 'SUSPENDED'):
-                    # Wake in place. The endpoint owns the same owner key and
-                    # slot, but its plan or compute config may have changed
-                    # while it slept, so the request digest is refreshed.
                     if row['owner_key'] != spec.owner_key:
                         raise JournalError('ALLOCATION_IDENTITY_MISMATCH')
                     revision = self._next_revision(connection)
-                    # The wake is the lazy version-switch boundary: the endpoint
-                    # re-reads its target runtime digest when it comes back.
                     connection.execute(
                         "UPDATE allocations SET state='STARTING',revision=?,spec_json=?,"
                         "request_digest=?,evidence_digest=NULL,"
@@ -287,7 +273,7 @@ class AgentJournal:
             if connection.execute("SELECT 1 FROM allocations WHERE owner_key=? AND state<>'STOPPED'",
                                   (spec.owner_key,)).fetchone():
                 raise JournalError('OWNER_ALREADY_ALLOCATED')
-            used = connection.execute("SELECT count(*) FROM allocations WHERE spec_json IS NOT NULL AND state<>'STOPPED'").fetchone()[0]
+            used = connection.execute("SELECT count(*) FROM allocations INDEXED BY journal_live WHERE spec_json IS NOT NULL AND state<>'STOPPED'").fetchone()[0]
             if used >= self.host.max_slots:
                 raise JournalError('HOST_CAPACITY_UNAVAILABLE')
             revision = self._next_revision(connection)
@@ -307,8 +293,6 @@ class AgentJournal:
                 if row['state'] in ('REVOKED', 'STOPPED'):
                     return self._result(row)
                 revision = self._next_revision(connection)
-                # A parked endpoint's hibernate proof is superseded: REVOKED must
-                # carry no evidence so the pending stop can record its own.
                 connection.execute(
                     "UPDATE allocations SET state='REVOKED',revision=?,evidence_digest=NULL WHERE id=?",
                     (revision, identity.allocation_id))
@@ -321,12 +305,7 @@ class AgentJournal:
             return self._result(self._get(connection, identity.allocation_id))
 
     def park(self, identity, evidence_digest, state='HIBERNATED'):
-        """Record that the process tree exited but the allocation is retained.
-
-        HIBERNATED keeps node-local PGDATA/LFC for an in-place wake; SUSPENDED
-        has cleared them. Neither writes a revocation tombstone, so the same
-        allocation can be claimed again.
-        """
+        """Record that the process tree exited but the allocation is retained."""
         if state not in ('HIBERNATED', 'SUSPENDED'):
             raise ValueError('Invalid park state')
         self._check_identity(identity)
@@ -371,12 +350,7 @@ class AgentJournal:
             return self._result(self._get(connection, identity.allocation_id))
 
     def record_runtime(self, identity, runtime_digest):
-        """Pin the PG runtime an endpoint currently runs on (A5).
-
-        Written when an endpoint is started and again when it is migrated to a
-        newer runtime at a sleep boundary, so a cell-agent that re-execs itself
-        can tell which PG build is under each slot.
-        """
+        """Pin the PG runtime an endpoint currently runs on (A5)."""
         self._check_identity(identity)
         digest(runtime_digest)
         with self._transaction() as connection:
@@ -398,13 +372,24 @@ class AgentJournal:
         with self._transaction() as connection:
             return self._result(self._get(connection, allocation_id))
 
-    def live_snapshot(self):
-        """Indexed bounded live rows plus revision from one SQLite snapshot.
+    def inspect_record(self, allocation_id):
+        """O(1) primary-key lookup returning the allocation record and parsed AllocationSpec."""
+        identifier(allocation_id)
+        with self._transaction() as connection:
+            row = self._get(connection, allocation_id)
+            if row is None:
+                return None
+            record = self._result(row)
+            spec = None
+            if row['spec_json'] is not None:
+                data = json.loads(row['spec_json'])
+                spec = AllocationSpec(identity=ComputeIdentity(**data.pop('identity')), **data)
+            record['allocation'] = spec
+            return record
 
-        Full integrity/history audit is performed at startup, not on this
-        periodic path. SQLite read errors and live-row corruption fail closed.
-        """
-        with self._transaction(full_verify=False) as connection:
+    def live_snapshot(self):
+        """Indexed bounded live rows plus revision from one SQLite snapshot."""
+        with self._transaction(full_verify=False, verify_live=False) as connection:
             metadata=connection.execute('SELECT revision,quarantined FROM metadata WHERE id=1').fetchone()
             if metadata['quarantined']:
                 raise JournalError('JOURNAL_QUARANTINED')
@@ -425,12 +410,8 @@ class AgentJournal:
             return dict(revision=metadata['revision'],allocations=result)
 
     def records(self):
-        """Consistent local recovery view, not permission to launch a process.
-
-        No credentials or execution argv are stored here. Callers must recheck
-        each record under their lifecycle coordination lock before acting.
-        """
-        with self._transaction() as connection:
+        """Consistent local recovery view, not permission to launch a process."""
+        with self._transaction(full_verify=True, verify_live=False) as connection:
             result = []
             for row in connection.execute('SELECT * FROM allocations ORDER BY id'):
                 record = self._result(row)
@@ -452,6 +433,5 @@ class AgentJournal:
             behind = row['revision'] < expected
             if behind:
                 connection.execute('UPDATE metadata SET quarantined=1 WHERE id=1')
-        # Commit the quarantine before raising: a rolled-back flag would allow later writes to erase the symptom.
         if behind:
             raise JournalError('JOURNAL_REVISION_BEHIND')

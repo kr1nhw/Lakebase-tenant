@@ -81,14 +81,15 @@ class ComputeSupervisor:
             raise SupervisorError('EXECUTION_SPEC_MISMATCH')
 
     def _record(self, unit):
-        for record in self.journal.records():
-            if record['identity']['allocation_id'] == unit.identity.allocation_id:
-                if ComputeIdentity(**record['identity']) != unit.identity:
-                    raise SupervisorError('ALLOCATION_IDENTITY_MISMATCH')
-                if record['allocation'] is not None:
-                    self._bind(record['allocation'], unit)
-                return record
-        return None
+        record = self.journal.inspect_record(unit.identity.allocation_id) if hasattr(self.journal, 'inspect_record') else next(
+            (r for r in self.journal.records() if r['identity']['allocation_id'] == unit.identity.allocation_id), None)
+        if record is None:
+            return None
+        if ComputeIdentity(**record['identity']) != unit.identity:
+            raise SupervisorError('ALLOCATION_IDENTITY_MISMATCH')
+        if record['allocation'] is not None:
+            self._bind(record['allocation'], unit)
+        return record
 
     def start(self, allocation, unit):
         with self._locked(unit):
@@ -103,7 +104,7 @@ class ComputeSupervisor:
 
             return self.driver.start(unit, admission_check=recheck)
 
-    def stop(self, unit, before_revoke=None):
+    def stop(self, unit, before_revoke=None, commit_hook=None):
         if before_revoke is not None and not callable(before_revoke):
             raise ValueError("Trusted stop authorization callback required")
         with self._locked(unit):
@@ -113,9 +114,14 @@ class ComputeSupervisor:
             if record is not None and record['state'] == 'STOPPED':
                 # The driver may generate a different digest without an old PID receipt.
                 # Return the durable original instead of producing conflicting evidence.
-                return self.journal.inspect(unit.identity.allocation_id)
+                res = self.journal.inspect(unit.identity.allocation_id)
+                if commit_hook is not None:
+                    commit_hook(lambda: res)
+                return res
             self.journal.revoke(unit.identity)  # Durable tombstone before mask/stop.
             proof = self.driver.stop(unit)
+            if commit_hook is not None:
+                return commit_hook(lambda: self.journal.complete_stop(unit.identity, proof['evidence_digest']))
             return self.journal.complete_stop(unit.identity, proof['evidence_digest'])
 
     def recover_stops(self, resolve_unit):

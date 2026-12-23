@@ -1,12 +1,14 @@
-"""Bounded local HTTP client executed inside an endpoint's network namespace.
+"""Bounded local HTTP client for compute_ctl inside an endpoint's network namespace.
 
-Called as a short-lived subprocess (`<python> -m lakeon_compute_agent.netns_http`)
-so `setns(CLONE_NEWNET)` never alters the parent cell-agent's network namespace.
-Talks exclusively to 127.0.0.1 inside the target netns.
+Prefers direct root-netns HTTP over the veth peer address (`meta skuid 0 ... dport 55434`)
+so `cell-agent` avoids spawning a Python subprocess on the critical `start-fast` path,
+falling back automatically to an isolated `setns(CLONE_NEWNET)` subprocess if direct
+routing is unavailable.
 """
 from __future__ import annotations
 
 import ctypes
+import errno
 import http.client
 import json
 import os
@@ -18,6 +20,32 @@ CLONE_NEWNET = 0x40000000
 
 class NetnsHttpError(RuntimeError):
     """Raised when an HTTP call inside an endpoint network namespace fails."""
+
+
+def _encode_body(body) -> bytes:
+    if isinstance(body, (dict, list)):
+        return json.dumps(body, separators=(',', ':')).encode('utf-8')
+    if isinstance(body, str):
+        return body.encode('utf-8')
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    return b''
+
+
+def _http_call(host: str, port: int, method: str, path: str,
+               payload: bytes | None, timeout: float) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection(host, int(port), timeout=float(timeout))
+    try:
+        headers = {'Accept': 'application/json'}
+        if payload is not None:
+            headers['Content-Type'] = 'application/json'
+            headers['Content-Length'] = str(len(payload))
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read(2 * 1024 * 1024)
+        return resp.status, data
+    finally:
+        conn.close()
 
 
 def _enter_netns(netns_path: str) -> None:
@@ -34,31 +62,33 @@ def _enter_netns(netns_path: str) -> None:
 def request_in_netns(netns_path: str, method: str, path: str, port: int = 55434,
                      body: bytes | None = None, timeout: float = 5.0) -> tuple[int, bytes]:
     _enter_netns(netns_path)
-    conn = http.client.HTTPConnection('127.0.0.1', int(port), timeout=float(timeout))
-    try:
-        headers = {'Accept': 'application/json'}
-        if body is not None:
-            headers['Content-Type'] = 'application/json'
-            headers['Content-Length'] = str(len(body))
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        data = resp.read(2 * 1024 * 1024)
-        return resp.status, data
-    finally:
-        conn.close()
+    return _http_call('127.0.0.1', int(port), method, path, body, float(timeout))
+
+
+def slot_http_request(netns_path: str, method: str, path: str, port: int = 55434,
+                      body=None, timeout: float = 5.0,
+                      direct_host: str | None = None) -> tuple[int, bytes]:
+    """Execute HTTP call directly over veth when possible, falling back to setns subprocess."""
+    payload = _encode_body(body) if method in ('POST', 'PUT', 'PATCH') else None
+    if direct_host:
+        try:
+            return _http_call(direct_host, int(port), method, path, payload, float(timeout))
+        except ConnectionRefusedError as exc:
+            # Route is reachable; compute_ctl HTTP server is simply not listening yet.
+            raise NetnsHttpError(f'direct HTTP connection refused ({method} {path})') from exc
+        except OSError as exc:
+            if getattr(exc, 'errno', None) == errno.ECONNREFUSED:
+                raise NetnsHttpError(f'direct HTTP connection refused ({method} {path})') from exc
+            # Fall through to netns subprocess if host output firewall has not yet been upgraded.
+        except http.client.HTTPException as exc:
+            raise NetnsHttpError(f'direct HTTP protocol error ({method} {path}): {exc}') from exc
+    return netns_request(netns_path, method, path, port=port, body=payload, timeout=timeout)
 
 
 def netns_request(netns_path: str, method: str, path: str, port: int = 55434,
                   body=None, timeout: float = 5.0) -> tuple[int, bytes]:
     """Run an HTTP request inside `netns_path` via an isolated subprocess."""
-    if isinstance(body, (dict, list)):
-        payload = json.dumps(body, separators=(',', ':')).encode('utf-8')
-    elif isinstance(body, str):
-        payload = body.encode('utf-8')
-    elif isinstance(body, (bytes, bytearray)):
-        payload = bytes(body)
-    else:
-        payload = b''
+    payload = _encode_body(body)
 
     env = dict(os.environ)
     pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -100,7 +100,7 @@ class AgentProtocol:
             raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
         return unit
 
-    def execute(self,action,allocation_id,body,peer_check=None):
+    def execute(self,action,allocation_id,body,peer_check=None,stop_commit_hook=None):
         command = parse_command(body)
         if action != command.action or allocation_id != command.allocation.identity.allocation_id:
             raise ProtocolError('COMMAND_TARGET_MISMATCH')
@@ -131,7 +131,7 @@ class AgentProtocol:
             supervisor.start(command.allocation,unit)
             record = self.journal.inspect(allocation_id)
         else:
-            record = supervisor.stop(unit,before_revoke=authorize)
+            record = supervisor.stop(unit,before_revoke=authorize,commit_hook=stop_commit_hook)
         return record  # No argv, private ComputeConfig, SQL credentials or unverified PG READY.
 
     def _host_status(self):
@@ -154,10 +154,13 @@ class AgentProtocol:
 
     def inspect(self,allocation_id):
         identifier(allocation_id)
-        records = [r for r in self.journal.records() if r['identity']['allocation_id']==allocation_id]
-        if not records:
+        if hasattr(self.journal, 'inspect_record'):
+            record = self.journal.inspect_record(allocation_id)
+        else:
+            records = [r for r in self.journal.records() if r['identity']['allocation_id']==allocation_id]
+            record = records[0] if records else None
+        if record is None:
             raise ProtocolError('ALLOCATION_NOT_OBSERVED',404)
-        record = records[0]
         if record['state']=='STARTING':
             self.driver.inspect(self._resolve(record['allocation']))
         return {k:v for k,v in record.items() if k!='allocation'}

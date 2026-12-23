@@ -58,6 +58,32 @@ def _page_aligned(value):
     return value - (value % PAGE_SIZE)
 
 
+def _proc_tcp_listening(pid, pg_port, proc_root='/proc'):
+    """Inspect `/proc/<pid>/net/tcp{,6}` directly for a TCP_LISTEN (`0A`) socket on `pg_port`.
+
+    Returns True/False when procfs socket tables are readable, or None when procfs is absent
+    (e.g. non-Linux simulated test environments) so callers fall back cleanly.
+    """
+    target_hex = f'{int(pg_port):04X}'
+    opened = False
+    base = Path(proc_root) / str(pid) / 'net'
+    for table in ('tcp', 'tcp6'):
+        try:
+            lines = (base / table).read_text().splitlines()
+        except OSError:
+            continue
+        opened = True
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != '0A':
+                continue
+            local_addr = parts[1]
+            colon = local_addr.rfind(':')
+            if colon > 0 and local_addr[colon + 1:].upper() == target_hex:
+                return True
+    return False if opened else None
+
+
 def _read(path):
     try:
         return Path(path).read_text().strip()
@@ -537,7 +563,10 @@ class CgroupDriver:
             if not path.is_dir() or not self._populated(path):
                 return 'EXITED'
             receipt = self._receipt(spec, path)
-            if self.host.namespace_listener(spec.network_namespace, pg_port):
+            listening = _proc_tcp_listening(receipt.pid, pg_port)
+            if listening is None:
+                listening = self.host.namespace_listener(spec.network_namespace, pg_port)
+            if listening:
                 return 'STARTING'
             after = self._receipt(spec, path)
             if after != receipt:

@@ -1,11 +1,13 @@
 """Explicitly constructed, bounded mTLS server. Importing never opens a listener."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import ipaddress
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import http.client
 import json
 import os
 import re
+import select
 import ssl
 import socket
 import threading
@@ -61,15 +63,14 @@ class _HeaderBudget:
     def __getattr__(self,name):return getattr(self.raw,name)
 
 
-class AgentHTTPServer(ThreadingHTTPServer):
-    daemon_threads=True
-    block_on_close=False
+class AgentHTTPServer(HTTPServer):
     # SO_REUSEADDR so a restart rebinds immediately while the previous
     # generation's connections sit in TIME_WAIT. It never lets two live
     # listeners share the port, which is the property that matters.
     allow_reuse_address=True
+    request_queue_size=128
 
-    def __init__(self,address,context,protocol,peer_policy,max_connections=16,ingress_timeout=5):
+    def __init__(self,address,context,protocol,peer_policy,max_connections=64,ingress_timeout=5,keepalive_timeout=15):
         ip=ipaddress.ip_address(address[0])
         allowed=[ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','127.0.0.0/8')]
         if ip.version!=4 or not any(ip in network for network in allowed):
@@ -78,32 +79,106 @@ class AgentHTTPServer(ThreadingHTTPServer):
             raise ValueError('Enrolled certificate policy required')
         if context.protocol!=ssl.PROTOCOL_TLS_SERVER or context.verify_mode!=ssl.CERT_REQUIRED or context.minimum_version<ssl.TLSVersion.TLSv1_2:
             raise ValueError('Strict mutual TLS required')
-        if type(max_connections) is not int or not 1<=max_connections<=64:
+        if type(max_connections) is not int or not 1<=max_connections<=256:
             raise ValueError('Bounded connection budget required')
         if type(ingress_timeout) not in (int,float) or not 0.1<=ingress_timeout<=10:
             raise ValueError('Bounded absolute ingress deadline required')
         self.ingress_timeout=ingress_timeout
+        self.keepalive_timeout=max(1.0, float(keepalive_timeout))
+        self.max_connections=max_connections
         self.context,self.protocol,self.peer_policy=context,protocol,peer_policy
         self.slots=threading.BoundedSemaphore(max_connections)
+        overflow_cap=min(64, max(4, max_connections // 2))
+        self._overflow_slots=threading.BoundedSemaphore(overflow_cap)
+        self._executor=ThreadPoolExecutor(max_workers=max_connections, thread_name_prefix='cell-rpc')
+        self._overflow_executor=ThreadPoolExecutor(max_workers=overflow_cap, thread_name_prefix='cell-rpc-q')
         super().__init__(address,_Handler)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=False)
+            self._overflow_executor.shutdown(wait=False)
 
     def get_request(self):
         connection,address=super().get_request()
         connection.settimeout(5)
+        try:
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         return connection,address
 
     def process_request(self,request,address):
-        if not self.slots.acquire(blocking=False):
+        if self.slots.acquire(blocking=False):
+            try:
+                self._executor.submit(self.process_request_thread, request, address)
+            except BaseException:
+                self.slots.release()
+                self.shutdown_request(request)
+                raise
+            return
+        if not self._overflow_slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
-        try:super().process_request(request,address)
+        try:
+            self._overflow_executor.submit(self._queued_request_thread, request, address)
         except BaseException:
-            self.slots.release()
+            self._overflow_slots.release()
+            self.shutdown_request(request)
             raise
 
+    def _queued_request_thread(self, request, address):
+        try:
+            wait_budget=min(1.5, float(self.ingress_timeout))
+            if self.slots.acquire(timeout=wait_budget):
+                self.process_request_thread(request, address)
+            else:
+                self._reject_busy(request)
+                self.shutdown_request(request)
+        except Exception:
+            self.handle_error(request, address)
+            self.shutdown_request(request)
+        finally:
+            self._overflow_slots.release()
+
+    def _reject_busy(self, request):
+        timer=None
+        try:
+            with self.context.wrap_socket(request,server_side=True,do_handshake_on_connect=False) as secured:
+                def expire():
+                    try:secured.shutdown(socket.SHUT_RDWR)
+                    except OSError:pass
+                timer=threading.Timer(min(1.5, float(self.ingress_timeout)), expire)
+                timer.daemon=True
+                timer.start()
+                secured.do_handshake()
+                self.peer_policy.check(secured.getpeercert(binary_form=True),secured.getpeercert())
+                body=b'{"error":"AGENT_BUSY"}'
+                serving=getattr(self.protocol,'session_id',None)
+                session_hdr=(f'X-Lakeon-Agent-Session: {serving}\r\n'.encode() if serving else b'')
+                resp=(b'HTTP/1.1 503 Service Unavailable\r\n'
+                      + session_hdr
+                      + b'Content-Type: application/json\r\n'
+                      + f'Content-Length: {len(body)}\r\n'.encode()
+                      + b'Connection: close\r\n\r\n'
+                      + body)
+                secured.sendall(resp)
+        except Exception:
+            pass
+        finally:
+            if timer is not None:
+                timer.cancel()
+
     def process_request_thread(self,request,address):
-        try:super().process_request_thread(request,address)
-        finally:self.slots.release()
+        try:
+            self.finish_request(request,address)
+        except Exception:
+            self.handle_error(request,address)
+        finally:
+            self.shutdown_request(request)
+            self.slots.release()
 
     def finish_request(self,request,address):
         # The deadline covers total handshake+headers+body time, not just idle reads.
@@ -119,7 +194,7 @@ class AgentHTTPServer(ThreadingHTTPServer):
                 secured.do_handshake()
                 # Reject unenrolled leaves before reading any HTTP header bytes.
                 self.peer_policy.check(secured.getpeercert(binary_form=True),secured.getpeercert())
-                self.RequestHandlerClass(secured,address,self,ingress_deadline=deadline,ingress_timer=timer)
+                self.RequestHandlerClass(secured,address,self,ingress_deadline=deadline,ingress_timer=timer,expire_fn=expire)
             finally:timer.cancel()
 
     def handle_error(self,request,address):
@@ -136,32 +211,83 @@ class _Handler(BaseHTTPRequestHandler):
     server_version='LakeonComputeAgent'
     sys_version=''
 
-    def __init__(self,*args,ingress_deadline,ingress_timer):
+    def __init__(self,*args,ingress_deadline,ingress_timer,expire_fn=None):
         self.ingress_deadline,self.ingress_timer=ingress_deadline,ingress_timer
+        self._expire_fn=expire_fn
+        self._requests_handled=0
         super().__init__(*args)
 
     def _finish_ingress(self):
         if time.monotonic()>=self.ingress_deadline:
             raise ProtocolError('INGRESS_DEADLINE_EXCEEDED',408)
-        self.ingress_timer.cancel()
+        if self.ingress_timer is not None:
+            self.ingress_timer.cancel()
 
     def setup(self):
         super().setup()
-        self.rfile=_HeaderBudget(self.rfile)
+        self._raw_rfile=self.rfile
+        self.rfile=_HeaderBudget(self._raw_rfile)
+
+    def handle_one_request(self):
+        if self._requests_handled > 0:
+            self.rfile = _HeaderBudget(self._raw_rfile)
+            # Wait up to keepalive_timeout for the next request to begin without
+            # arming the strict ingress timer until bytes are actually readable.
+            try:
+                if getattr(self.connection, 'pending', lambda: 0)() == 0:
+                    readable, _, _ = select.select([self.connection], [], [], self.server.keepalive_timeout)
+                    if not readable:
+                        self.close_connection = True
+                        return
+            except (OSError, ValueError):
+                self.close_connection = True
+                return
+            self.connection.settimeout(max(1.0, float(self.server.ingress_timeout)))
+            self.ingress_deadline = time.monotonic() + self.server.ingress_timeout
+            if self._expire_fn is not None:
+                self.ingress_timer = threading.Timer(self.server.ingress_timeout, self._expire_fn)
+                self.ingress_timer.daemon = True
+                self.ingress_timer.start()
+        self._requests_handled += 1
+        try:
+            super().handle_one_request()
+        finally:
+            if self.ingress_timer is not None:
+                self.ingress_timer.cancel()
 
     def log_message(self,*args):pass
 
+    def _should_keep_alive(self, status):
+        if status >= 400:
+            return False
+        if getattr(self, 'request_version', 'HTTP/1.0') < 'HTTP/1.1':
+            return False
+        conn_hdr = (self.headers.get('Connection') or '').lower() if hasattr(self, 'headers') and self.headers else 'close'
+        if 'close' in conn_hdr:
+            return False
+        slots = getattr(self.server, 'slots', None)
+        total = getattr(slots, '_initial_value', 1)
+        free = getattr(slots, '_value', 0)
+        # Shed idle keep-alive sockets automatically under heavy burst or tiny test budgets.
+        return total >= 4 and free * 4 >= total
+
     def _reply(self,status,value):
         data=json.dumps(value,separators=(',',':'),allow_nan=False).encode()
+        keep_alive=self._should_keep_alive(status)
         self.send_response(status)
         serving=getattr(self.server.protocol,'session_id',None)
         if serving is not None: self.send_header('X-Lakeon-Agent-Session',serving)
         self.send_header('Content-Type','application/json')
         self.send_header('Content-Length',str(len(data)))
-        self.send_header('Connection','close')
+        if keep_alive:
+            self.send_header('Connection','keep-alive')
+            self.send_header('Keep-Alive',f'timeout={int(self.server.keepalive_timeout)}')
+        else:
+            self.send_header('Connection','close')
         self.end_headers()
         self.wfile.write(data)
-        self.close_connection=True
+        self.wfile.flush()
+        self.close_connection = not keep_alive
 
     def _handle(self):
         try:

@@ -1,31 +1,30 @@
-"""Cell-autonomous uniform provisional compute_ctl pool (P0.1).
+"""Cell-autonomous uniform provisional compute_ctl pool (P0.1 / P0.2).
 
-The cell-agent owns provisional pool sizing, lifecycle, and hard-veto eviction
-inside its local resident_budget. Provisional slots live in a separate local
-SQLite store (provisional.sqlite) and never appear in tenant catalog/journal
+The cell-agent owns provisional pool sizing, lifecycle, pre-provisioned slot
+network fabric (`net_key`), immediate-wake parallel replenishment, and hard-veto
+eviction inside its local resident_budget. Provisional slots live in a separate
+local SQLite store (provisional.sqlite) and never appear in tenant catalog/journal
 inventory until claimed and verified ready.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict
 import json
 import math
 import os
 from pathlib import Path
 import shutil
 import sqlite3
-import stat
 import threading
 import time
 import uuid
 
 from .cgroup_driver import CELL_SLICE, SLOT_PREFIX
-from .model import ComputeIdentity, canonical
+from .model import ComputeIdentity
 from .neon import NeonError, NeonLaunch, empty_compute_config, validate_jwks_file, wait_empty_ready
-from .resources import ResourceLimits, cell_limits
+from .resources import cell_limits
 from .runtime import Catalog, atomic_private_json
-from .systemd_driver import DriverError
 
 LIVE_PROV_STATES = ('PROVISIONING', 'IDLE', 'CLAIMING', 'RECYCLING')
 DEFAULT_PROVISIONAL_CU = '0.25'
@@ -69,6 +68,7 @@ class ProvisionalPoolManager:
         self.claiming_ttl_ms = max(5_000, int(cfg.get('claiming_ttl_seconds', 30)) * 1000)
         self.reconcile_interval = max(1.0, float(cfg.get('reconcile_interval_seconds', 5.0)))
         self.max_replenish_per_tick = max(0, int(cfg.get('max_replenish_per_tick', 4)))
+        self.replenish_workers = max(1, min(8, int(cfg.get('replenish_workers', 4))))
         self.claim_window_seconds = max(10.0, float(cfg.get('claim_window_seconds', 60.0)))
         self.burst_multiplier = max(1.0, float(cfg.get('burst_multiplier', 1.5)))
         self.backoff_initial = max(1.0, float(cfg.get('backoff_initial_seconds', 10.0)))
@@ -111,7 +111,7 @@ class ProvisionalPoolManager:
         with sqlite3.connect(self.db_path) as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=FULL;
+                PRAGMA synchronous=NORMAL;
                 CREATE TABLE IF NOT EXISTS provisional_slots (
                     prov_id TEXT PRIMARY KEY,
                     slot INTEGER NOT NULL,
@@ -121,12 +121,16 @@ class ProvisionalPoolManager:
                     created_at_ms INTEGER NOT NULL,
                     claiming_since_ms INTEGER,
                     claimed_by TEXT,
-                    pid INTEGER
+                    pid INTEGER,
+                    net_key TEXT
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS live_prov_slot
                     ON provisional_slots(slot)
                     WHERE state NOT IN ('CLAIMED', 'RELEASED');
             ''')
+            cols = {row[1] for row in db.execute('PRAGMA table_info(provisional_slots)').fetchall()}
+            if 'net_key' not in cols:
+                db.execute('ALTER TABLE provisional_slots ADD COLUMN net_key TEXT')
         Catalog.sync(self.db_path.parent)
 
     @contextmanager
@@ -134,7 +138,7 @@ class ProvisionalPoolManager:
         db = sqlite3.connect(self.db_path.as_uri() + '?mode=rw', uri=True, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
-            db.execute('PRAGMA synchronous=FULL')
+            db.execute('PRAGMA synchronous=NORMAL')
             db.execute('BEGIN IMMEDIATE')
             yield db
             db.execute('COMMIT')
@@ -155,7 +159,49 @@ class ProvisionalPoolManager:
             agent_epoch=host.agent_epoch,
         )
 
-    def build_prov_unit(self, prov_id: str, incarnation: str, slot: int, runtime_digest: str):
+    def _sandbox_names(self, identity: ComputeIdentity, slot: int, net_key: str | None = None):
+        if net_key:
+            try:
+                return self.protocol.sandbox.names(identity, slot, net_key=net_key)
+            except TypeError:
+                pass
+        return self.protocol.sandbox.names(identity, slot)
+
+    def _sandbox_prepare(self, identity: ComputeIdentity, slot: int, port: int, net_key: str | None = None):
+        if net_key:
+            try:
+                return self.protocol.sandbox.prepare(identity, slot, port, net_key=net_key)
+            except TypeError:
+                pass
+        return self.protocol.sandbox.prepare(identity, slot, port)
+
+    def _sandbox_cleanup(self, identity: ComputeIdentity, slot: int, net_key: str | None = None):
+        if net_key:
+            try:
+                return self.protocol.sandbox.cleanup(identity, slot, net_key=net_key)
+            except TypeError:
+                pass
+        return self.protocol.sandbox.cleanup(identity, slot)
+
+    def _remove_work_dir(self, work_parent: Path):
+        if not work_parent.exists():
+            return
+        if work_parent.is_symlink():
+            return
+        trash_fn = getattr(self.protocol, 'trash_work_dir', None)
+        if callable(trash_fn):
+            try:
+                trash_fn(work_parent)
+                return
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(work_parent)
+        except OSError:
+            pass
+
+    def build_prov_unit(self, prov_id: str, incarnation: str, slot: int,
+                        runtime_digest: str, net_key: str | None = None):
         identity = self._prov_identity(prov_id, incarnation)
         root = self.manifest['work_root'] + '/' + str(slot)
         limits = cell_limits(DEFAULT_PROVISIONAL_CU, 64)
@@ -172,18 +218,26 @@ class ProvisionalPoolManager:
             internal_http_port=55435,
             monitor_port=55436,
             limits=limits,
-            listen_address=self.protocol.sandbox.names(identity, slot)[-1],
+            listen_address=self._sandbox_names(identity, slot, net_key=net_key)[-1],
             postgres_binary=self.manifest.get('postgres_binary', '') or '',
             direct_postgres=False,
             lakebase_mode=False,
         )
-        unit = self.protocol.sandbox.unit(
-            launch, slot, self.manifest['runtime_rootfs'],
+        unit_kwargs = dict(
             private_work_mount=True,
             private_audit_mounts=False,
             runtime_bundle=(artifacts if artifacts != self.manifest['runtime_artifacts'] else ''),
             extra_env=(('INSTANCE_ID', prov_id),),
         )
+        if net_key:
+            try:
+                unit = self.protocol.sandbox.unit(
+                    launch, slot, self.manifest['runtime_rootfs'], net_key=net_key, **unit_kwargs)
+                return launch, unit
+            except TypeError:
+                pass
+        unit = self.protocol.sandbox.unit(
+            launch, slot, self.manifest['runtime_rootfs'], **unit_kwargs)
         return launch, unit
 
     # -------------------------------------------------------- read-only views
@@ -198,12 +252,12 @@ class ProvisionalPoolManager:
         namespaces = set()
         with self._tx() as db:
             rows = db.execute(
-                "SELECT prov_id, incarnation, slot FROM provisional_slots WHERE state NOT IN ('CLAIMED', 'RELEASED')"
+                "SELECT prov_id, incarnation, slot, net_key FROM provisional_slots WHERE state NOT IN ('CLAIMED', 'RELEASED')"
             ).fetchall()
         for r in rows:
             identity = self._prov_identity(r['prov_id'], r['incarnation'])
             try:
-                ns = self.protocol.sandbox.names(identity, int(r['slot']))[0]
+                ns = self._sandbox_names(identity, int(r['slot']), net_key=r['net_key'])[0]
                 namespaces.add(ns)
             except Exception:
                 continue
@@ -227,7 +281,6 @@ class ProvisionalPoolManager:
         cell_class = self.manifest.get('cell_class')
         class_mem = CELL_CLASSES.get(cell_class, {}).get('memory_bytes', 0) if cell_class else 0
 
-        # Container cgroup memory.max if bounded, else host MemTotal * 0.80
         mem_max = _read_int(root / 'memory.max')
         if mem_max <= 0:
             mem_total = 0
@@ -295,6 +348,7 @@ class ProvisionalPoolManager:
             runtime_digest=self.runtime_digest,
             min_idle=self.min_idle,
             max_idle=self.max_idle,
+            replenish_workers=self.replenish_workers,
             budget_ratio=self.budget_ratio,
             per_slot_bytes=self.per_slot_bytes,
             idle_count=counts['idle'],
@@ -335,7 +389,8 @@ class ProvisionalPoolManager:
             incarnation = row['incarnation']
             state = row['state']
             if state == 'IDLE':
-                _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'])
+                _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'],
+                                               net_key=row.get('net_key'))
                 try:
                     receipt = self.protocol.driver.driver.inspect(unit)
                     ns_ok = self.protocol.sandbox.namespace_in_view(unit.network_namespace)
@@ -344,7 +399,6 @@ class ProvisionalPoolManager:
                     ns_ok = False
                 if receipt is not None and ns_ok:
                     continue
-            # Stale PROVISIONING, RECYCLING, or dead IDLE -> reap cleanly
             self._reap_slot(row, reason=None)
 
     def start(self):
@@ -377,22 +431,19 @@ class ProvisionalPoolManager:
         prov_id = row['prov_id']
         slot = int(row['slot'])
         incarnation = row['incarnation']
+        net_key = row.get('net_key')
         identity = self._prov_identity(prov_id, incarnation)
-        _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'])
+        _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'], net_key=net_key)
         try:
             self.protocol.driver.driver.stop(unit)
         except Exception:
             pass
         try:
-            self.protocol.sandbox.cleanup(identity, slot)
+            self._sandbox_cleanup(identity, slot, net_key=net_key)
         except Exception:
             pass
         work_parent = Path(self.manifest['work_root']) / str(slot)
-        if work_parent.exists() and not work_parent.is_symlink():
-            try:
-                shutil.rmtree(work_parent)
-            except OSError:
-                pass
+        self._remove_work_dir(work_parent)
         with self._tx() as db:
             db.execute(
                 "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=? AND state<>'CLAIMED'",
@@ -456,7 +507,8 @@ class ProvisionalPoolManager:
             elif now_ms - int(row['created_at_ms']) > self.max_ttl_ms:
                 reason = 'ttl_expired'
             else:
-                _, unit = self.build_prov_unit(row['prov_id'], row['incarnation'], int(row['slot']), row['runtime_digest'])
+                _, unit = self.build_prov_unit(row['prov_id'], row['incarnation'], int(row['slot']),
+                                               row['runtime_digest'], net_key=row.get('net_key'))
                 try:
                     live = self.protocol.driver.driver.inspect(unit) is not None and self.protocol.sandbox.namespace_in_view(unit.network_namespace)
                 except Exception:
@@ -489,17 +541,32 @@ class ProvisionalPoolManager:
                     self._reap_slot(row, reason='budget_cap')
             surviving_idle = surviving_idle[excess:]
 
-        # 4. Replenish up to desired_idle if enabled, healthy, and not in backoff.
+        # 4. Parallel replenish up to desired_idle if enabled, healthy, and not in backoff.
         if self.enabled and not self.protocol.draining and self.protocol.pressure_safe():
             if time.monotonic() >= self._backoff_until:
-                deficit = desired - len(surviving_idle)
-                for _ in range(max(0, min(deficit, self.max_replenish_per_tick))):
-                    if self._stop.is_set() or self.protocol.draining or not self.protocol.pressure_safe():
-                        break
-                    ok = self._provision_one()
-                    if not ok:
-                        break
+                in_flight = self.state_counts()['provisioning']
+                deficit = desired - (len(surviving_idle) + in_flight)
+                batch = max(0, min(deficit, self.max_replenish_per_tick))
+                if batch == 1:
+                    if not self._stop.is_set():
+                        self._provision_one()
+                elif batch > 1:
+                    workers = min(batch, self.replenish_workers)
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='prov-repl') as pool:
+                        futures = [
+                            pool.submit(self._provision_if_active)
+                            for _ in range(batch)
+                        ]
+                        for fut in futures:
+                            fut.result()
         self.write_metrics()
+
+    def _provision_if_active(self) -> bool:
+        if self._stop.is_set() or self.protocol.draining or not self.protocol.pressure_safe():
+            return False
+        if time.monotonic() < self._backoff_until:
+            return False
+        return self._provision_one()
 
     def _pick_free_slot(self) -> int | None:
         max_slots = self.protocol.journal.host.max_slots
@@ -529,19 +596,21 @@ class ProvisionalPoolManager:
             slot = self._pick_free_slot()
             if slot is None:
                 return False
+            net_key = f'slot:{self.protocol.journal.host.boot_id}:{slot}:{prov_id}'
             try:
                 with self._tx() as db:
                     db.execute(
-                        "INSERT INTO provisional_slots(prov_id,slot,incarnation,runtime_digest,state,created_at_ms) "
-                        "VALUES(?,?,?,?,'PROVISIONING',?)",
-                        (prov_id, slot, incarnation, self.runtime_digest, now_ms),
+                        "INSERT INTO provisional_slots(prov_id,slot,incarnation,runtime_digest,state,created_at_ms,net_key) "
+                        "VALUES(?,?,?,?,'PROVISIONING',?,?)",
+                        (prov_id, slot, incarnation, self.runtime_digest, now_ms, net_key),
                     )
             except sqlite3.IntegrityError:
                 return False
 
-        row = dict(prov_id=prov_id, slot=slot, incarnation=incarnation, runtime_digest=self.runtime_digest)
+        row = dict(prov_id=prov_id, slot=slot, incarnation=incarnation,
+                   runtime_digest=self.runtime_digest, net_key=net_key)
         try:
-            launch, unit = self.build_prov_unit(prov_id, incarnation, slot, self.runtime_digest)
+            launch, unit = self.build_prov_unit(prov_id, incarnation, slot, self.runtime_digest, net_key=net_key)
             parent = Path(launch.work_directory).parent
             parent.mkdir(mode=0o700, exist_ok=True)
             os.chmod(parent, 0o711)
@@ -567,14 +636,15 @@ class ProvisionalPoolManager:
             Catalog.sync(parent)
 
             pg_port = self.manifest['pg_port_base'] + slot
-            self.protocol.sandbox.prepare(launch.identity, slot, pg_port)
+            self._sandbox_prepare(launch.identity, slot, pg_port, net_key=net_key)
             from dataclasses import replace as _replace
             warmup_unit = _replace(unit, limits=cell_limits('1', 64))
             receipt = self.protocol.driver.driver.start(warmup_unit, lambda: None)
-            wait_empty_ready(unit.network_namespace, external_http_port=55434, timeout_seconds=25.0)
+            wait_empty_ready(unit.network_namespace, external_http_port=55434,
+                             timeout_seconds=25.0, direct_host=launch.listen_address)
             self.protocol.driver.driver.update_limits_phase1(unit, unit.limits)
             self.protocol.driver.driver.update_limits_phase2(unit, unit.limits)
-            pid = int(receipt.get('pid') or 0) if isinstance(receipt, dict) else 0
+            pid = int(getattr(receipt, 'pid', 0) or (receipt.get('pid') if isinstance(receipt, dict) else 0) or 0)
             with self._tx() as db:
                 db.execute(
                     "UPDATE provisional_slots SET state='IDLE', pid=? WHERE prov_id=? AND state='PROVISIONING'",
@@ -599,7 +669,7 @@ class ProvisionalPoolManager:
 
     # ------------------------------------------------------------ claim / abort
     def claim(self, allocation_id: str, runtime_digest: str | None = None) -> dict | None:
-        """Atomically pop one IDLE provisional slot matching runtime_digest."""
+        """Atomically pop one IDLE provisional slot matching runtime_digest and wake replenisher immediately."""
         target_digest = runtime_digest or self.runtime_digest
         now_ms = int(time.time() * 1000)
         with self._tx() as db:
@@ -628,6 +698,7 @@ class ProvisionalPoolManager:
         with self._lock:
             self._claim_timestamps.append(time.monotonic())
         self.write_metrics()
+        self.wake()
         return record
 
     def mark_claimed(self, prov_id: str, allocation_id: str):
@@ -645,8 +716,10 @@ class ProvisionalPoolManager:
         prov_id = slot_record['prov_id']
         slot = int(slot_record['slot'])
         incarnation = slot_record['incarnation']
+        net_key = slot_record.get('net_key')
         prov_identity = self._prov_identity(prov_id, incarnation)
-        _, prov_unit = self.build_prov_unit(prov_id, incarnation, slot, slot_record['runtime_digest'])
+        _, prov_unit = self.build_prov_unit(prov_id, incarnation, slot, slot_record['runtime_digest'],
+                                            net_key=net_key)
 
         # 1. Stop both possible cgroups (0-PID proof).
         for u in (target_unit, prov_unit):
@@ -655,20 +728,16 @@ class ProvisionalPoolManager:
                     self.protocol.driver.driver.stop(u)
                 except Exception:
                     pass
-        # 2. Clean up both possible network identities (rekey may or may not have happened).
-        for ident in (target_identity, prov_identity):
+        # 2. Clean up pre-provisioned net_key fabric and any legacy rekeyed identity.
+        for ident, key in ((prov_identity, net_key), (target_identity, None)):
             if ident is not None:
                 try:
-                    self.protocol.sandbox.cleanup(ident, slot)
+                    self._sandbox_cleanup(ident, slot, net_key=key)
                 except Exception:
                     pass
-        # 3. Clean work tree.
+        # 3. Clean work tree via atomic .trash rename.
         work_parent = Path(self.manifest['work_root']) / str(slot)
-        if work_parent.exists() and not work_parent.is_symlink():
-            try:
-                shutil.rmtree(work_parent)
-            except OSError:
-                pass
+        self._remove_work_dir(work_parent)
         with self._tx() as db:
             db.execute(
                 "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=?",

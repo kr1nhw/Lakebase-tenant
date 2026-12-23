@@ -199,6 +199,17 @@ class Catalog:
             revision=db.execute('SELECT revision FROM metadata WHERE id=1').fetchone()[0]
             rows=db.execute("SELECT descriptor,state FROM preparations INDEXED BY live_slot WHERE state<>'STOPPED' ORDER BY allocation_id").fetchall()
             return dict(revision=revision,allocations=[dict(identity=json.loads(row[0])['allocation']['identity'],state=row[1]) for row in rows])
+    def live_descriptors(self):
+        with self.transaction() as db:
+            revision=db.execute('SELECT revision FROM metadata WHERE id=1').fetchone()[0]
+            rows=db.execute("SELECT allocation_id,descriptor,state FROM preparations INDEXED BY live_slot WHERE state<>'STOPPED' ORDER BY allocation_id").fetchall()
+            descriptors={}
+            allocations=[]
+            for alloc_id, raw_desc, state in rows:
+                desc=dict(json.loads(raw_desc), state=state)
+                descriptors[alloc_id]=desc
+                allocations.append(dict(identity=desc['allocation']['identity'], state=state))
+            return dict(revision=revision, allocations=allocations, descriptors=descriptors)
 
 
 def atomic_private_json(path,value,uid=0):

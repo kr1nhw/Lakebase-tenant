@@ -33,11 +33,6 @@ class NeonLaunch:
     routing_host: str = ''
     routing_port: int = 0
     postgres_binary: str = ''
-    # P0 self-contained mode: start `postgres` directly instead of `compute_ctl`.
-    # compute_ctl needs a complete Neon ComputeConfig from a control plane; a
-    # cell that is deployed without one (P0 has no business traffic) still has to
-    # serve real PostgreSQL endpoints, so the agent can launch the postmaster
-    # itself. The production default stays compute_ctl.
     direct_postgres: bool = False
     server_settings: tuple = ()
     lakebase_mode: bool = False
@@ -58,7 +53,6 @@ class NeonLaunch:
             raise ValueError('Distinct unprivileged ports required')
         if self.postgres_binary:
             absolute_path(self.postgres_binary)
-        # Validate UID/GID, identity, limits and all final argv constraints too.
         self.unit_spec()
 
     @property
@@ -137,22 +131,15 @@ def configure(source, allocation, launch):
         raise NeonError('NEON_CONFIG_INVALID') from error
 
 
-# Fixed SQL for cell drain: how many backends are mid-transaction right now.
-# Only the two counters leave the endpoint, never query text or identifiers.
 ACTIVITY_SQL = ('SELECT json_build_object('
                 "'active',count(*) FILTER (WHERE state='active'),"
                 "'idle_in_transaction',count(*) FILTER (WHERE state LIKE 'idle in transaction%')"
                 ") FROM pg_stat_activity WHERE backend_type='client backend'"
-                # The probe is itself a client backend in state 'active'; without
-                # this the count never reaches zero and a drain never finishes.
                 " AND pid <> pg_backend_pid()")
 
 OBSERVED_SETTINGS = dict(tenant_id='neon.tenant_id', timeline_id='neon.timeline_id', port='port',
                          unix_socket_directories='unix_socket_directories', listen_addresses='listen_addresses',
                          default_transaction_read_only='default_transaction_read_only')
-# Parameters that are safe to apply with SIGHUP (design §8.4 effect matrix).
-# shared_buffers and max_connections are PGC_POSTMASTER: they need a restart,
-# so `/reconfigure` rejects them instead of pretending the change took effect.
 SIGHUP_SETTINGS = frozenset({
     'work_mem', 'maintenance_work_mem', 'autovacuum_work_mem', 'temp_buffers',
     'effective_cache_size', 'random_page_cost', 'seq_page_cost',
@@ -177,12 +164,7 @@ def verify_observation(observation, allocation, launch):
 
 
 def start_ready(supervisor, allocation, launch, query, timeout_seconds=120):
-    """Return the verified process receipt, never publish a route or release a slot.
-
-    query(sql, timeout_seconds) is a trusted, bounded local PG transport returning
-    one parsed JSON object. It raises PG_NOT_READY only for connection/startup
-    transients. All other failures are definitive and retain the allocation.
-    """
+    """Return the verified process receipt, never publish a route or release a slot."""
     import math
     import time
     if (type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
@@ -217,11 +199,7 @@ def start_ready(supervisor, allocation, launch, query, timeout_seconds=120):
 
 
 def inspect_ready(supervisor, allocation, launch, query, timeout_seconds=2):
-    """One local SQL observation; caller holds the Supervisor allocation lock.
-
-    Never starts a process and never persists READY. A successful observation is
-    useful only to the authenticated, still-authorized caller of this request.
-    """
+    """One local SQL observation; caller holds the Supervisor allocation lock."""
     import math
     import time
     if (type(timeout_seconds) not in (int,float) or not math.isfinite(timeout_seconds)
@@ -276,18 +254,19 @@ def empty_compute_config(jwks):
     return {'spec': None, 'compute_ctl_config': {'jwks': jwks}}
 
 
-def wait_empty_ready(netns_path, external_http_port=55434, timeout_seconds=10.0):
-    """Poll GET /status inside a provisional netns until compute_ctl reports Empty."""
+def wait_empty_ready(netns_path, external_http_port=55434, timeout_seconds=10.0, direct_host=None):
+    """Poll GET /status inside a provisional slot until compute_ctl reports Empty."""
     import json
     import time
-    from .netns_http import NetnsHttpError, netns_request
+    from .netns_http import NetnsHttpError, slot_http_request
     deadline = time.monotonic() + timeout_seconds
     last_error = None
     while time.monotonic() < deadline:
         remaining = max(0.2, min(1.5, deadline - time.monotonic()))
         try:
-            status, body = netns_request(netns_path, 'GET', '/status',
-                                         port=external_http_port, timeout=remaining)
+            status, body = slot_http_request(netns_path, 'GET', '/status',
+                                             port=external_http_port, timeout=remaining,
+                                             direct_host=direct_host)
             if status == 200:
                 payload = json.loads(body.decode('utf-8'))
                 if str(payload.get('status', '')).lower() == 'empty':
@@ -298,14 +277,15 @@ def wait_empty_ready(netns_path, external_http_port=55434, timeout_seconds=10.0)
     raise NeonError('PROVISIONAL_EMPTY_TIMEOUT') from last_error
 
 
-def configure_provisional(netns_path, config_payload, external_http_port=55434, timeout_seconds=10.0):
-    """Send POST /configure with full ComputeConfig to an Empty compute_ctl inside netns."""
+def configure_provisional(netns_path, config_payload, external_http_port=55434, timeout_seconds=10.0, direct_host=None):
+    """Send POST /configure with full ComputeConfig to an Empty compute_ctl inside slot."""
     import json
-    from .netns_http import NetnsHttpError, netns_request
+    from .netns_http import NetnsHttpError, slot_http_request
     try:
-        status, body = netns_request(netns_path, 'POST', '/configure',
-                                     port=external_http_port, body=config_payload,
-                                     timeout=timeout_seconds)
+        status, body = slot_http_request(netns_path, 'POST', '/configure',
+                                         port=external_http_port, body=config_payload,
+                                         timeout=timeout_seconds,
+                                         direct_host=direct_host)
     except NetnsHttpError as error:
         raise NeonError('PROVISIONAL_CONFIGURE_FAILED') from error
     if status != 200:
@@ -315,4 +295,3 @@ def configure_provisional(netns_path, config_payload, external_http_port=55434, 
         return json.loads(body.decode('utf-8')) if body else {}
     except ValueError:
         return {}
-
