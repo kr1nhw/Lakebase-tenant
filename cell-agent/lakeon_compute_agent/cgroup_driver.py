@@ -132,6 +132,9 @@ class CgroupDriver:
         self.host = host or NativeHost()
         self.root = Path(root)
         self.slice_path = self.root / CELL_SLICE
+        self._env_verified = False
+        self._cell_prepared = False
+        self._boot_id_cache = None
 
     # ---------------------------------------------------------------- identity
     def slot_name(self, identity):
@@ -173,6 +176,7 @@ class CgroupDriver:
         # agent has vacated the root. Any longer path means a shared namespace.
         if own not in ('0::/', '0::/' + AGENT_LEAF):
             raise DriverError('CGROUP_NAMESPACE_NOT_PRIVATE')
+        self._env_verified = True
         return True
 
     def vacate_root(self):
@@ -261,6 +265,7 @@ class CgroupDriver:
         enabled = set(_read(self.slice_path / 'cgroup.subtree_control').split())
         if not set(REQUIRED_CONTROLLERS) <= enabled:
             raise DriverError('CGROUP_CONTROLLER_UNAVAILABLE')
+        self._cell_prepared = True
         return dict(slice=str(self.slice_path), controllers=sorted(enabled))
 
     @staticmethod
@@ -283,8 +288,15 @@ class CgroupDriver:
         if (identity.host_id, identity.boot_id, identity.agent_epoch) != (
                 expected.host_id, expected.boot_id, expected.agent_epoch):
             raise DriverError('HOST_IDENTITY_MISMATCH')
-        self.verify_environment()
-        if self.host.read('/proc/sys/kernel/random/boot_id').strip() != identity.boot_id:
+        if not self._env_verified:
+            self.verify_environment()
+        if type(self.host) is NativeHost:
+            if self._boot_id_cache is None:
+                self._boot_id_cache = self.host.read('/proc/sys/kernel/random/boot_id').strip()
+            actual_boot_id = self._boot_id_cache
+        else:
+            actual_boot_id = self.host.read('/proc/sys/kernel/random/boot_id').strip()
+        if actual_boot_id != identity.boot_id:
             raise DriverError('HOST_IDENTITY_MISMATCH')
         try:
             info = self.lock_root.lstat()
@@ -384,7 +396,8 @@ class CgroupDriver:
             old_path = self.slot_path(old_spec)
             if not old_path.is_dir() or not self._populated(old_path):
                 raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
-            self.prepare_cell()
+            if not self._cell_prepared or not self.slice_path.is_dir():
+                self.prepare_cell()
             new_path = self._ensure_slot(new_spec)
             self._write_limits(new_spec, new_path)
             self._check_limits(new_spec, new_path)
@@ -583,7 +596,8 @@ class CgroupDriver:
                 # Never blindly restart a live endpoint: report the running one.
                 return self._inspect(spec)
             self.host.validate_execution(spec)
-            self.prepare_cell()
+            if not self._cell_prepared or not self.slice_path.is_dir():
+                self.prepare_cell()
             path = self._ensure_slot(spec)
             self._write_limits(spec, path)
             self._check_limits(spec, path)

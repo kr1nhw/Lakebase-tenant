@@ -1,10 +1,11 @@
-"""Cell-autonomous uniform provisional compute_ctl pool (P0.1 / P0.2).
+"""Cell-autonomous uniform provisional compute_ctl pool (P0.1 / P0.2 / P0.3).
 
 The cell-agent owns provisional pool sizing, lifecycle, pre-provisioned slot
-network fabric (`net_key`), immediate-wake parallel replenishment, and hard-veto
-eviction inside its local resident_budget. Provisional slots live in a separate
-local SQLite store (provisional.sqlite) and never appear in tenant catalog/journal
-inventory until claimed and verified ready.
+network fabric (`net_key`), burst-debounced parallel replenishment, asynchronous
+metrics flushing, and hard-veto eviction inside its local `resident_budget`.
+When `protocol.state_store` is active, provisional slots are governed directly
+by `cell_slots` inside the unified `cell_state.sqlite` WAL database (no separate
+`provisional.sqlite` file and no `membership_lock` contention).
 """
 from __future__ import annotations
 
@@ -56,9 +57,14 @@ class ProvisionalPoolManager:
 
     def __init__(self, protocol):
         self.protocol = protocol
+        self.store = getattr(protocol, 'state_store', None)
         self.manifest = protocol.manifest
         cfg = self.manifest.get('provisional_pool') or {}
-        self.enabled = bool(cfg.get('enabled', False)) and protocol.driver_name == 'cgroup' and protocol.pg_launch == 'compute_ctl'
+        self.enabled = (
+            bool(cfg.get('enabled', False))
+            and protocol.driver_name == 'cgroup'
+            and protocol.pg_launch == 'compute_ctl'
+        )
         self.min_idle = max(0, int(cfg.get('min_idle', 4)))
         self.max_idle = max(self.min_idle, int(cfg.get('max_idle', 12)))
         self.budget_ratio = float(cfg.get('budget_ratio', 0.10))
@@ -67,6 +73,8 @@ class ProvisionalPoolManager:
         self.max_ttl_ms = max(60_000, int(cfg.get('max_ttl_seconds', 3600)) * 1000)
         self.claiming_ttl_ms = max(5_000, int(cfg.get('claiming_ttl_seconds', 30)) * 1000)
         self.reconcile_interval = max(1.0, float(cfg.get('reconcile_interval_seconds', 5.0)))
+        self.replenish_debounce_seconds = max(0.0, float(cfg.get('replenish_debounce_seconds', 0.40)))
+        self.metrics_flush_interval = max(0.1, float(cfg.get('metrics_flush_interval_seconds', 0.50)))
         self.max_replenish_per_tick = max(0, int(cfg.get('max_replenish_per_tick', 4)))
         self.replenish_workers = max(1, min(8, int(cfg.get('replenish_workers', 4))))
         self.claim_window_seconds = max(10.0, float(cfg.get('claim_window_seconds', 60.0)))
@@ -83,7 +91,10 @@ class ProvisionalPoolManager:
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._metrics_dirty = threading.Event()
         self._thread = None
+        self._metrics_thread = None
+        self._debounce_timer: threading.Timer | None = None
 
         self._claim_timestamps = []
         self._consecutive_failures = 0
@@ -99,11 +110,12 @@ class ProvisionalPoolManager:
             'ttl_expired': 0,
             'runtime_rotated': 0,
         }
-        self._init_db()
+        if self.store is None:
+            self._init_db()
         self.startup_reattach()
-        self.write_metrics()
+        self._flush_metrics_now()
 
-    # ------------------------------------------------------------ SQLite store
+    # ------------------------------------------------- legacy fallback SQLite
     def _init_db(self):
         if not self.db_path.exists():
             fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -242,6 +254,8 @@ class ProvisionalPoolManager:
 
     # -------------------------------------------------------- read-only views
     def active_slots(self) -> set:
+        if self.store is not None:
+            return self.store.prov_active_slots()
         with self._tx() as db:
             rows = db.execute(
                 "SELECT slot FROM provisional_slots WHERE state NOT IN ('CLAIMED', 'RELEASED')"
@@ -249,6 +263,8 @@ class ProvisionalPoolManager:
             return {int(r['slot']) for r in rows}
 
     def active_namespaces(self) -> set:
+        if self.store is not None:
+            return self.store.active_slot_namespaces()
         namespaces = set()
         with self._tx() as db:
             rows = db.execute(
@@ -264,6 +280,8 @@ class ProvisionalPoolManager:
         return namespaces
 
     def state_counts(self) -> dict:
+        if self.store is not None:
+            return self.store.prov_state_counts()
         counts = {'provisioning': 0, 'idle': 0, 'claiming': 0, 'recycling': 0}
         with self._tx() as db:
             for row in db.execute(
@@ -366,7 +384,7 @@ class ProvisionalPoolManager:
             last_claim_error=self._last_claim_error,
         )
 
-    def write_metrics(self):
+    def _flush_metrics_now(self):
         try:
             snap = self.summary()
             tmp = self.metrics_path.with_name(self.metrics_path.name + '.tmp')
@@ -376,19 +394,40 @@ class ProvisionalPoolManager:
         except OSError:
             pass
 
+    def write_metrics(self, force: bool = False):
+        """Mark metrics dirty for async flush when background loop is active; sync otherwise."""
+        if force or self._metrics_thread is None:
+            self._flush_metrics_now()
+        else:
+            self._metrics_dirty.set()
+
+    def _metrics_loop(self):
+        while not self._stop.is_set():
+            self._metrics_dirty.wait(self.reconcile_interval)
+            if self._stop.is_set():
+                break
+            if self._metrics_dirty.is_set():
+                self._metrics_dirty.clear()
+                self._flush_metrics_now()
+                # Rate-limit cgroup/proc walks during high-rate claim bursts.
+                self._stop.wait(self.metrics_flush_interval)
+
     # ---------------------------------------------------- lifecycle & reattach
     def startup_reattach(self):
         """Reattach live IDLE provisional slots on agent restart/hot-reload; reap stale ones."""
-        with self._tx() as db:
-            rows = [dict(r) for r in db.execute(
-                "SELECT * FROM provisional_slots WHERE state NOT IN ('CLAIMED', 'RELEASED')"
-            ).fetchall()]
+        if self.store is not None:
+            rows = self.store.prov_non_released_rows()
+        else:
+            with self._tx() as db:
+                rows = [dict(r) for r in db.execute(
+                    "SELECT * FROM provisional_slots WHERE state NOT IN ('CLAIMED', 'RELEASED')"
+                ).fetchall()]
         for row in rows:
             prov_id = row['prov_id']
             slot = int(row['slot'])
             incarnation = row['incarnation']
             state = row['state']
-            if state == 'IDLE':
+            if state in ('IDLE', 'PROV_IDLE'):
                 _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'],
                                                net_key=row.get('net_key'))
                 try:
@@ -404,6 +443,8 @@ class ProvisionalPoolManager:
     def start(self):
         if self._thread is not None:
             return self
+        self._metrics_thread = threading.Thread(target=self._metrics_loop, name='provisional-metrics', daemon=True)
+        self._metrics_thread.start()
         self._thread = threading.Thread(target=self._loop, name='provisional-pool', daemon=True)
         self._thread.start()
         return self
@@ -411,12 +452,48 @@ class ProvisionalPoolManager:
     def stop(self):
         self._stop.set()
         self._wake.set()
+        self._metrics_dirty.set()
+        with self._lock:
+            if self._debounce_timer is not None:
+                self._debounce_timer.cancel()
+                self._debounce_timer = None
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+        if self._metrics_thread is not None:
+            self._metrics_thread.join(timeout=2)
+            self._metrics_thread = None
 
     def wake(self):
         self._wake.set()
+
+    def request_replenish(self):
+        """Debounce background `bwrap` replenishment across concurrent wake bursts."""
+        if self._thread is None or self.replenish_debounce_seconds <= 0:
+            self.wake()
+            return
+        try:
+            idle_now = self.state_counts()['idle']
+        except Exception:
+            idle_now = 0
+        if idle_now <= 1:
+            self.wake()
+            return
+        with self._lock:
+            if self._stop.is_set():
+                return
+            if self._debounce_timer is not None:
+                return
+            timer = threading.Timer(self.replenish_debounce_seconds, self._fire_debounced_wake)
+            timer.daemon = True
+            self._debounce_timer = timer
+            timer.start()
+
+    def _fire_debounced_wake(self):
+        with self._lock:
+            self._debounce_timer = None
+        if not self._stop.is_set():
+            self._wake.set()
 
     def _loop(self):
         while not self._stop.is_set():
@@ -432,6 +509,8 @@ class ProvisionalPoolManager:
         slot = int(row['slot'])
         incarnation = row['incarnation']
         net_key = row.get('net_key')
+        if self.store is not None and prov_id:
+            self.store.prov_begin_recycle(prov_id)
         identity = self._prov_identity(prov_id, incarnation)
         _, unit = self.build_prov_unit(prov_id, incarnation, slot, row['runtime_digest'], net_key=net_key)
         try:
@@ -444,16 +523,27 @@ class ProvisionalPoolManager:
             pass
         work_parent = Path(self.manifest['work_root']) / str(slot)
         self._remove_work_dir(work_parent)
-        with self._tx() as db:
-            db.execute(
-                "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=? AND state<>'CLAIMED'",
-                (prov_id,),
-            )
+        if self.store is not None:
+            if prov_id:
+                self.store.prov_finish_release(prov_id)
+        else:
+            with self._tx() as db:
+                db.execute(
+                    "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=? AND state<>'CLAIMED'",
+                    (prov_id,),
+                )
         if reason and reason in self._evictions_by_reason:
             with self._lock:
                 self._evictions_by_reason[reason] += 1
 
     def evict_all(self, reason: str = 'draining'):
+        if self.store is not None:
+            rows = self.store.prov_idle_rows()
+            for row in rows:
+                if self.store.prov_begin_recycle(row['prov_id'], expected_state='PROV_IDLE'):
+                    self._reap_slot(row, reason=reason)
+            self.write_metrics(force=True)
+            return
         with self._tx() as db:
             rows = [dict(r) for r in db.execute(
                 "SELECT * FROM provisional_slots WHERE state='IDLE' ORDER BY created_at_ms ASC"
@@ -466,33 +556,42 @@ class ProvisionalPoolManager:
                 ).rowcount
             if updated:
                 self._reap_slot(row, reason=reason)
-        self.write_metrics()
+        self.write_metrics(force=True)
 
     def reconcile_once(self):
         now_ms = int(time.time() * 1000)
 
         # 1. Sweep stuck CLAIMING slots past claiming_ttl_ms.
-        with self._tx() as db:
-            stuck = [dict(r) for r in db.execute(
-                "SELECT * FROM provisional_slots WHERE state='CLAIMING' AND claiming_since_ms IS NOT NULL AND ? - claiming_since_ms > ?",
-                (now_ms, self.claiming_ttl_ms),
-            ).fetchall()]
-        for row in stuck:
+        if self.store is not None:
+            stuck = self.store.prov_stuck_claiming_rows(now_ms, self.claiming_ttl_ms)
+            for row in stuck:
+                if self.store.prov_begin_recycle(row['prov_id'], expected_state='PROV_CLAIMING'):
+                    self._reap_slot(row, reason=None)
+                    with self._lock:
+                        self._stuck_reclaimed_total += 1
+            idle_rows = self.store.prov_idle_rows()
+        else:
             with self._tx() as db:
-                updated = db.execute(
-                    "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='CLAIMING'",
-                    (row['prov_id'],),
-                ).rowcount
-            if updated:
-                self._reap_slot(row, reason=None)
-                with self._lock:
-                    self._stuck_reclaimed_total += 1
+                stuck = [dict(r) for r in db.execute(
+                    "SELECT * FROM provisional_slots WHERE state='CLAIMING' AND claiming_since_ms IS NOT NULL AND ? - claiming_since_ms > ?",
+                    (now_ms, self.claiming_ttl_ms),
+                ).fetchall()]
+            for row in stuck:
+                with self._tx() as db:
+                    updated = db.execute(
+                        "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='CLAIMING'",
+                        (row['prov_id'],),
+                    ).rowcount
+                if updated:
+                    self._reap_slot(row, reason=None)
+                    with self._lock:
+                        self._stuck_reclaimed_total += 1
+            with self._tx() as db:
+                idle_rows = [dict(r) for r in db.execute(
+                    "SELECT * FROM provisional_slots WHERE state='IDLE' ORDER BY created_at_ms ASC"
+                ).fetchall()]
 
         # 2. Check liveness, TTL, and runtime digest rotation of IDLE slots.
-        with self._tx() as db:
-            idle_rows = [dict(r) for r in db.execute(
-                "SELECT * FROM provisional_slots WHERE state='IDLE' ORDER BY created_at_ms ASC"
-            ).fetchall()]
         surviving_idle = []
         for row in idle_rows:
             reason = None
@@ -510,17 +609,23 @@ class ProvisionalPoolManager:
                 _, unit = self.build_prov_unit(row['prov_id'], row['incarnation'], int(row['slot']),
                                                row['runtime_digest'], net_key=row.get('net_key'))
                 try:
-                    live = self.protocol.driver.driver.inspect(unit) is not None and self.protocol.sandbox.namespace_in_view(unit.network_namespace)
+                    live = (
+                        self.protocol.driver.driver.inspect(unit) is not None
+                        and self.protocol.sandbox.namespace_in_view(unit.network_namespace)
+                    )
                 except Exception:
                     live = False
                 if not live:
                     reason = 'ttl_expired'
             if reason is not None:
-                with self._tx() as db:
-                    updated = db.execute(
-                        "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='IDLE'",
-                        (row['prov_id'],),
-                    ).rowcount
+                if self.store is not None:
+                    updated = self.store.prov_begin_recycle(row['prov_id'], expected_state='PROV_IDLE')
+                else:
+                    with self._tx() as db:
+                        updated = db.execute(
+                            "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='IDLE'",
+                            (row['prov_id'],),
+                        ).rowcount > 0
                 if updated:
                     self._reap_slot(row, reason=reason)
             else:
@@ -532,11 +637,14 @@ class ProvisionalPoolManager:
         if len(surviving_idle) > effective_cap:
             excess = len(surviving_idle) - effective_cap
             for row in surviving_idle[:excess]:
-                with self._tx() as db:
-                    updated = db.execute(
-                        "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='IDLE'",
-                        (row['prov_id'],),
-                    ).rowcount
+                if self.store is not None:
+                    updated = self.store.prov_begin_recycle(row['prov_id'], expected_state='PROV_IDLE')
+                else:
+                    with self._tx() as db:
+                        updated = db.execute(
+                            "UPDATE provisional_slots SET state='RECYCLING' WHERE prov_id=? AND state='IDLE'",
+                            (row['prov_id'],),
+                        ).rowcount > 0
                 if updated:
                     self._reap_slot(row, reason='budget_cap')
             surviving_idle = surviving_idle[excess:]
@@ -592,20 +700,35 @@ class ProvisionalPoolManager:
         incarnation = 'inc-' + uuid.uuid4().hex[:12]
         now_ms = int(time.time() * 1000)
 
-        with self.protocol.membership_lock:
-            slot = self._pick_free_slot()
-            if slot is None:
+        if self.store is not None:
+            prov_identity = self._prov_identity(prov_id, incarnation)
+            reserved = self.store.prov_reserve_free_slot(
+                prov_id=prov_id,
+                incarnation=incarnation,
+                runtime_digest=self.runtime_digest,
+                net_key_fn=lambda s: f'slot:{self.protocol.journal.host.boot_id}:{s}:{prov_id}',
+                prov_ns_fn=lambda s, nk: self._sandbox_names(prov_identity, s, net_key=nk)[0],
+                created_at_ms=now_ms,
+            )
+            if reserved is None:
                 return False
-            net_key = f'slot:{self.protocol.journal.host.boot_id}:{slot}:{prov_id}'
-            try:
-                with self._tx() as db:
-                    db.execute(
-                        "INSERT INTO provisional_slots(prov_id,slot,incarnation,runtime_digest,state,created_at_ms,net_key) "
-                        "VALUES(?,?,?,?,'PROVISIONING',?,?)",
-                        (prov_id, slot, incarnation, self.runtime_digest, now_ms, net_key),
-                    )
-            except sqlite3.IntegrityError:
-                return False
+            slot = int(reserved['slot'])
+            net_key = reserved['net_key']
+        else:
+            with self.protocol.membership_lock:
+                slot = self._pick_free_slot()
+                if slot is None:
+                    return False
+                net_key = f'slot:{self.protocol.journal.host.boot_id}:{slot}:{prov_id}'
+                try:
+                    with self._tx() as db:
+                        db.execute(
+                            "INSERT INTO provisional_slots(prov_id,slot,incarnation,runtime_digest,state,created_at_ms,net_key) "
+                            "VALUES(?,?,?,?,'PROVISIONING',?,?)",
+                            (prov_id, slot, incarnation, self.runtime_digest, now_ms, net_key),
+                        )
+                except sqlite3.IntegrityError:
+                    return False
 
         row = dict(prov_id=prov_id, slot=slot, incarnation=incarnation,
                    runtime_digest=self.runtime_digest, net_key=net_key)
@@ -620,7 +743,7 @@ class ProvisionalPoolManager:
             socket_path = work / 'socket'
             socket_path.mkdir(mode=0o700, exist_ok=True)
             os.chown(socket_path, launch.uid, launch.gid)
-            atomic_private_json(launch.config_path, empty_compute_config(jwks), launch.uid)
+            atomic_private_json(launch.config_path, empty_compute_config(jwks), launch.uid, sync_dir=False)
             for name, line in (
                 ('passwd', f'compute:x:{launch.uid}:{launch.gid}:Compute:/nonexistent:/usr/sbin/nologin\n'),
                 ('group', f'compute:x:{launch.gid}:\n'),
@@ -632,8 +755,6 @@ class ProvisionalPoolManager:
                     os.fchmod(stream.fileno(), 0o444)
                     stream.write(line)
                     stream.flush()
-                    os.fsync(stream.fileno())
-            Catalog.sync(parent)
 
             pg_port = self.manifest['pg_port_base'] + slot
             self._sandbox_prepare(launch.identity, slot, pg_port, net_key=net_key)
@@ -645,15 +766,19 @@ class ProvisionalPoolManager:
             self.protocol.driver.driver.update_limits_phase1(unit, unit.limits)
             self.protocol.driver.driver.update_limits_phase2(unit, unit.limits)
             pid = int(getattr(receipt, 'pid', 0) or (receipt.get('pid') if isinstance(receipt, dict) else 0) or 0)
-            with self._tx() as db:
-                db.execute(
-                    "UPDATE provisional_slots SET state='IDLE', pid=? WHERE prov_id=? AND state='PROVISIONING'",
-                    (pid, prov_id),
-                )
+            if self.store is not None:
+                self.store.prov_mark_idle(prov_id, pid)
+            else:
+                with self._tx() as db:
+                    db.execute(
+                        "UPDATE provisional_slots SET state='IDLE', pid=? WHERE prov_id=? AND state='PROVISIONING'",
+                        (pid, prov_id),
+                    )
             with self._lock:
                 self._consecutive_failures = 0
                 self._backoff_until = 0.0
                 self._last_error = ''
+            self.write_metrics()
             return True
         except Exception as err:
             self._reap_slot(row, reason=None)
@@ -668,47 +793,62 @@ class ProvisionalPoolManager:
             self._last_error = message
 
     # ------------------------------------------------------------ claim / abort
-    def claim(self, allocation_id: str, runtime_digest: str | None = None) -> dict | None:
-        """Atomically pop one IDLE provisional slot matching runtime_digest and wake replenisher immediately."""
+    def claim(self, allocation_id: str, runtime_digest: str | None = None,
+              owner_key: str | None = None, target_ns_fn=None) -> dict | None:
+        """Atomically pop one IDLE provisional slot and fence `target_ns` in `cell_slots`."""
         target_digest = runtime_digest or self.runtime_digest
         now_ms = int(time.time() * 1000)
-        with self._tx() as db:
-            if target_digest:
-                row = db.execute(
-                    "SELECT * FROM provisional_slots WHERE state='IDLE' AND runtime_digest=? ORDER BY created_at_ms ASC LIMIT 1",
-                    (target_digest,),
-                ).fetchone()
-            else:
-                row = db.execute(
-                    "SELECT * FROM provisional_slots WHERE state='IDLE' ORDER BY created_at_ms ASC LIMIT 1"
-                ).fetchone()
-            if row is None:
+        if self.store is not None:
+            record = self.store.prov_claim(
+                allocation_id=allocation_id,
+                target_digest=target_digest,
+                now_ms=now_ms,
+                owner_key=owner_key,
+                target_ns_fn=target_ns_fn,
+            )
+            if record is None:
                 return None
-            updated = db.execute(
-                "UPDATE provisional_slots SET state='CLAIMING', claiming_since_ms=?, claimed_by=? "
-                "WHERE prov_id=? AND state='IDLE'",
-                (now_ms, allocation_id, row['prov_id']),
-            ).rowcount
-            if not updated:
-                return None
-            record = dict(row)
-            record['state'] = 'CLAIMING'
-            record['claiming_since_ms'] = now_ms
-            record['claimed_by'] = allocation_id
+        else:
+            with self._tx() as db:
+                if target_digest:
+                    row = db.execute(
+                        "SELECT * FROM provisional_slots WHERE state='IDLE' AND runtime_digest=? ORDER BY created_at_ms ASC LIMIT 1",
+                        (target_digest,),
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT * FROM provisional_slots WHERE state='IDLE' ORDER BY created_at_ms ASC LIMIT 1"
+                    ).fetchone()
+                if row is None:
+                    return None
+                updated = db.execute(
+                    "UPDATE provisional_slots SET state='CLAIMING', claiming_since_ms=?, claimed_by=? "
+                    "WHERE prov_id=? AND state='IDLE'",
+                    (now_ms, allocation_id, row['prov_id']),
+                ).rowcount
+                if not updated:
+                    return None
+                record = dict(row)
+                record['state'] = 'CLAIMING'
+                record['claiming_since_ms'] = now_ms
+                record['claimed_by'] = allocation_id
         with self._lock:
             self._claim_timestamps.append(time.monotonic())
         self.write_metrics()
-        self.wake()
+        self.request_replenish()
         return record
 
     def mark_claimed(self, prov_id: str, allocation_id: str):
-        with self._tx() as db:
-            db.execute(
-                "UPDATE provisional_slots SET state='CLAIMED', claimed_by=? WHERE prov_id=?",
-                (allocation_id, prov_id),
-            )
+        if self.store is not None:
+            self.store.prov_mark_claimed(prov_id, allocation_id)
+        else:
+            with self._tx() as db:
+                db.execute(
+                    "UPDATE provisional_slots SET state='CLAIMED', claimed_by=? WHERE prov_id=?",
+                    (allocation_id, prov_id),
+                )
         self.write_metrics()
-        self.wake()
+        self.request_replenish()
 
     def abort_claim(self, slot_record: dict, target_identity: ComputeIdentity | None = None,
                     target_unit=None):
@@ -717,6 +857,8 @@ class ProvisionalPoolManager:
         slot = int(slot_record['slot'])
         incarnation = slot_record['incarnation']
         net_key = slot_record.get('net_key')
+        if self.store is not None and prov_id:
+            self.store.prov_begin_recycle(prov_id)
         prov_identity = self._prov_identity(prov_id, incarnation)
         _, prov_unit = self.build_prov_unit(prov_id, incarnation, slot, slot_record['runtime_digest'],
                                             net_key=net_key)
@@ -738,10 +880,14 @@ class ProvisionalPoolManager:
         # 3. Clean work tree via atomic .trash rename.
         work_parent = Path(self.manifest['work_root']) / str(slot)
         self._remove_work_dir(work_parent)
-        with self._tx() as db:
-            db.execute(
-                "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=?",
-                (prov_id,),
-            )
+        if self.store is not None:
+            if prov_id:
+                self.store.prov_finish_release(prov_id)
+        else:
+            with self._tx() as db:
+                db.execute(
+                    "UPDATE provisional_slots SET state='RELEASED' WHERE prov_id=?",
+                    (prov_id,),
+                )
         self.write_metrics()
-        self.wake()
+        self.request_replenish()

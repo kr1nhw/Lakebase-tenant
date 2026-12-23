@@ -423,6 +423,10 @@ class AgentJournal:
                 result.append(record)
             return result
 
+    @classmethod
+    def from_store(cls, store):
+        return _StoreBackedJournal(store)
+
     def assert_revision_at_least(self, expected):
         if type(expected) is not int or expected < 0:
             raise ValueError('Invalid expected revision')
@@ -435,3 +439,42 @@ class AgentJournal:
                 connection.execute('UPDATE metadata SET quarantined=1 WHERE id=1')
         if behind:
             raise JournalError('JOURNAL_REVISION_BEHIND')
+
+
+class _StoreBackedJournal(AgentJournal):
+    """`AgentJournal` view backed by unified `CellStateStore` (`cell_state.sqlite`)."""
+
+    def __init__(self, store):
+        self.store = store
+        self.path = store.path
+        self.host = store.host
+
+    def claim(self, spec, runtime_digest=None):
+        return self.store.journal_claim(spec, runtime_digest=runtime_digest)
+
+    def revoke(self, identity):
+        return self.store.journal_revoke(identity)
+
+    def park(self, identity, evidence_digest, state='HIBERNATED'):
+        return self.store.journal_park(identity, evidence_digest, state=state)
+
+    def complete_stop(self, identity, evidence_digest):
+        return self.store.journal_complete_stop(identity, evidence_digest)
+
+    def record_runtime(self, identity, runtime_digest):
+        return self.store.journal_record_runtime(identity, runtime_digest)
+
+    def inspect(self, allocation_id):
+        return self.store.journal_inspect(allocation_id)
+
+    def inspect_record(self, allocation_id):
+        return self.store.journal_inspect_record(allocation_id)
+
+    def live_snapshot(self):
+        return self.store.journal_live_snapshot()
+
+    def records(self):
+        return self.store.journal_records()
+
+    def assert_revision_at_least(self, expected):
+        return self.store.journal_assert_revision_at_least(expected)

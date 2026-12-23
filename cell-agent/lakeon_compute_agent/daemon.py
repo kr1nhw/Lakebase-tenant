@@ -276,8 +276,9 @@ def driver_name(manifest):
 
 
 class NativeProtocol(AgentProtocol):
-    def __init__(self,manifest,journal,catalog,sandbox,locks):
+    def __init__(self,manifest,journal,catalog,sandbox,locks,state_store=None):
         self.manifest,self.catalog,self.sandbox=manifest,catalog,sandbox
+        self.state_store = state_store or (getattr(journal, 'store', None) if getattr(journal, 'store', None) is getattr(catalog, 'store', object()) else None)
         self.reconciliation=None
         self.driver_name=driver_name(manifest)
         self.work_reaper=WorkDirReaper(manifest['work_root'])
@@ -285,9 +286,6 @@ class NativeProtocol(AgentProtocol):
             self.work_reaper.drain_once()
         driver=RuntimeDriver(self._build_driver(manifest,journal.host,locks),catalog,sandbox,reaper=self.work_reaper)
         driver.pressure_safe=self.pressure_safe
-        # Endpoint-scoped work takes a stripe; only the set of live allocations
-        # takes the membership lock, so a slow start or basebackup cannot stall
-        # reconcile() or another slot's preparation.
         self.draining=False
         self.manifest_path=''
         self.pg_launch=manifest.get('pg_launch','compute_ctl')
@@ -310,15 +308,15 @@ class NativeProtocol(AgentProtocol):
                          lambda:self.reconciliation is not None and self.reconciliation.healthy())
         super().__init__(journal,driver,locks,self.resolve,gate,self.readiness,self.pressure_safe)
         self.reconciliation=Reconciliation(journal.host,self.session_id,lambda:self.inventory(use_cache=True),gate.now_ms)
-        # Replay the second commit if the daemon died after the proof was
-        # journaled. Only exact proved identities may release their live slot.
-        for row in catalog.inventory()['allocations']:
-            key = row['identity']['allocation_id']
-            receipt = journal.inspect(key)
-            if receipt and receipt['state'] == 'STOPPED':
-                if row['identity'] != receipt['identity']:
-                    raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
-                catalog.transition(key, 'STOPPED')
+        if self.state_store is None:
+            # Legacy 2-DB mode: replay second commit if daemon died after journaling STOPPED.
+            for row in catalog.inventory()['allocations']:
+                key = row['identity']['allocation_id']
+                receipt = journal.inspect(key)
+                if receipt and receipt['state'] == 'STOPPED':
+                    if row['identity'] != receipt['identity']:
+                        raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+                    catalog.transition(key, 'STOPPED')
         self.provisional_pool=None
         if self.driver_name=='cgroup' and isinstance(manifest.get('provisional_pool'),dict):
             from .provisional_pool import ProvisionalPoolManager
@@ -373,6 +371,7 @@ class NativeProtocol(AgentProtocol):
             def authorize():
                 if peer_check is not None: peer_check()
                 if action in ('START','READY') and not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
+            store = getattr(self, 'state_store', None)
             if action != 'STOP':
                 result = super().execute(action,allocation_id,body,authorize)
                 if action == 'START':
@@ -380,9 +379,29 @@ class NativeProtocol(AgentProtocol):
                     if isinstance(digest_value,str) and digest_value:
                         self.journal.record_runtime(
                             ComputeIdentity(**result['identity']), digest_value)
-                    with self.membership_lock:
+                    if store is not None:
                         self._invalidate_inventory_cache()
+                    else:
+                        with self.membership_lock:
+                            self._invalidate_inventory_cache()
                 return result
+            if store is not None:
+                self._invalidate_inventory_cache()
+                try:
+                    desc = self.catalog.get(allocation_id)
+                    if isinstance(desc, dict) and desc.get('state') != 'STOPPED':
+                        ident = ComputeIdentity(**desc['allocation']['identity'])
+                        stop_ns = self.sandbox.names(ident, desc['slot'], net_key=desc.get('net_key'))[0]
+                        store.begin_stop_slot(allocation_id, target_ns=stop_ns)
+                except (ProtocolError, KeyError, TypeError):
+                    pass
+                def commit_stop_unified(complete_journal_fn):
+                    with store.write_tx():
+                        committed_record = complete_journal_fn()
+                        self.catalog.transition(allocation_id, 'STOPPED')
+                    self._invalidate_inventory_cache()
+                    return committed_record
+                return super().execute('STOP', allocation_id, body, authorize, stop_commit_hook=commit_stop_unified)
             stop_ns = None
             with self.membership_lock:
                 self._invalidate_inventory_cache()
@@ -445,12 +464,20 @@ class NativeProtocol(AgentProtocol):
             if not self.gate.clock_healthy(): raise ProtocolError('HOST_CLOCK_UNHEALTHY')
             return self.reconciliation.accept(request)
     def inventory(self, use_cache=False):
+        if getattr(self, 'state_store', None) is not None:
+            return self._inventory(use_cache=use_cache)
         with self.membership_lock:
             return self._inventory(use_cache=use_cache)
     def _inventory(self, use_cache=False):
-        cat_live = self.catalog.live_descriptors()
-        journal_snapshot = self.journal.live_snapshot()
-        in_flight_key = frozenset(self._in_flight_namespaces)
+        store = getattr(self, 'state_store', None)
+        if store is not None:
+            cat_live, journal_snapshot, slot_namespaces = store.snapshot_for_inventory()
+            in_flight_key = frozenset(slot_namespaces)
+        else:
+            cat_live = self.catalog.live_descriptors()
+            journal_snapshot = self.journal.live_snapshot()
+            slot_namespaces = set()
+            in_flight_key = frozenset(self._in_flight_namespaces)
         rev_key = (cat_live['revision'], journal_snapshot.get('revision', 0))
         if use_cache and self._inventory_cache is not None:
             cached_rev, cached_inflight, cached_exp, cached_inv = self._inventory_cache
@@ -472,7 +499,7 @@ class NativeProtocol(AgentProtocol):
             inventory['allocations'].append(dict(identity=record['identity'], state='REVOKED'))
         if os.uname().sysname=='Linux':
             expected_units=set()
-            expected_namespaces=set()
+            expected_namespaces=set(slot_namespaces)
             for row in inventory['allocations']:
                 descriptor=descriptors[row['identity']['allocation_id']]
                 expected_units.add(self.unit(descriptor).unit_name)
@@ -481,11 +508,17 @@ class NativeProtocol(AgentProtocol):
             cgroups=Path('/sys/fs/cgroup/lakeon.slice/lakeon-compute.slice')
             if cgroups.exists() and any(path.name not in expected_units for path in cgroups.glob('lakeon-compute-*.service')):
                 raise ProtocolError('UNKNOWN_LOCAL_CGROUP')
-            if self.provisional_pool is not None:
-                expected_namespaces |= self.provisional_pool.active_namespaces()
-            expected_namespaces |= self._in_flight_namespaces
+            if store is None:
+                if self.provisional_pool is not None:
+                    expected_namespaces |= self.provisional_pool.active_namespaces()
+                expected_namespaces |= self._in_flight_namespaces
             names=self.sandbox.live_namespaces()
-            if names-expected_namespaces: raise ProtocolError('UNKNOWN_LOCAL_NETWORK_NAMESPACE')
+            unexpected=names-expected_namespaces
+            if unexpected and store is not None:
+                # Double-collect against concurrent slot birth after snapshot.
+                expected_namespaces |= store.active_slot_namespaces()
+                unexpected = (names & self.sandbox.live_namespaces()) - expected_namespaces
+            if unexpected: raise ProtocolError('UNKNOWN_LOCAL_NETWORK_NAMESPACE')
         for row in inventory['allocations']:
             alloc_id = row['identity']['allocation_id']
             record = records.get(alloc_id)
@@ -514,7 +547,8 @@ class NativeProtocol(AgentProtocol):
     # ------------------------------------------------------- cell-only RPCs
     def hibernate(self,allocation_id,body,peer_check):
         """POST /v1/endpoints/{id}/hibernate: stop the postmaster, keep the disk."""
-        with self.endpoint_lock(allocation_id), self.membership_lock:
+        lock_ctx = _NullLock() if getattr(self, 'state_store', None) is not None else self.membership_lock
+        with self.endpoint_lock(allocation_id), lock_ctx:
             peer_check()
             try:
                 request=json.loads(body,object_pairs_hook=_object)
@@ -636,8 +670,11 @@ class NativeProtocol(AgentProtocol):
 
     def cell_resources(self):
         """GET /v1/cell/resources: the answer to `kubectl exec isComputeInUse`."""
-        with self.membership_lock:
+        if getattr(self, 'state_store', None) is not None:
             cat_live=self.catalog.live_descriptors()
+        else:
+            with self.membership_lock:
+                cat_live=self.catalog.live_descriptors()
         endpoints=[]
         for row in cat_live['allocations']:
             descriptor=cat_live['descriptors'][row['identity']['allocation_id']]
@@ -788,20 +825,31 @@ class NativeProtocol(AgentProtocol):
             descriptor['execution_ref']=execution_digest(unit)
             descriptor['allocation']['spec_digest']=descriptor['execution_ref']
             return descriptor
+        store = getattr(self, 'state_store', None)
         prep_ns = None
-        with self.membership_lock:
-            record = self.journal.inspect(allocation_id)
-            if record and record['state'] in ('REVOKED', 'STOPPED'):
-                raise ProtocolError('ALLOCATION_REVOKED')
-            held = {self.catalog.get(r['identity']['allocation_id'])['slot']
-                    for r in self.journal.live_snapshot()['allocations'] if r['state'] == 'REVOKED'}
-            if self.provisional_pool is not None:
-                held |= self.provisional_pool.active_slots()
-            descriptor=self.catalog.reserve(allocation_id,request_hash,self.journal.host.max_slots,build,held)
+        if store is not None:
+            descriptor = self.catalog.reserve(
+                allocation_id,
+                request_hash,
+                self.journal.host.max_slots,
+                build,
+                target_ns_fn=lambda s, d: self.sandbox.names(allocation.identity, s, net_key=d.get('net_key'))[0],
+            )
             self._invalidate_inventory_cache()
-            if descriptor['state'] != 'PREPARED':
-                prep_ns = self.sandbox.names(allocation.identity, descriptor['slot'], net_key=descriptor.get('net_key'))[0]
-                self._in_flight_namespaces.add(prep_ns)
+        else:
+            with self.membership_lock:
+                record = self.journal.inspect(allocation_id)
+                if record and record['state'] in ('REVOKED', 'STOPPED'):
+                    raise ProtocolError('ALLOCATION_REVOKED')
+                held = {self.catalog.get(r['identity']['allocation_id'])['slot']
+                        for r in self.journal.live_snapshot()['allocations'] if r['state'] == 'REVOKED'}
+                if self.provisional_pool is not None:
+                    held |= self.provisional_pool.active_slots()
+                descriptor=self.catalog.reserve(allocation_id,request_hash,self.journal.host.max_slots,build,held)
+                self._invalidate_inventory_cache()
+                if descriptor['state'] != 'PREPARED':
+                    prep_ns = self.sandbox.names(allocation.identity, descriptor['slot'], net_key=descriptor.get('net_key'))[0]
+                    self._in_flight_namespaces.add(prep_ns)
         try:
             authorize()
             if descriptor['state']=='PREPARED':
@@ -839,6 +887,11 @@ class NativeProtocol(AgentProtocol):
                 self._init_pgdata(launch)
             authorize()
             self.sandbox.prepare(launch.identity,descriptor['slot'],descriptor['pg_port'],net_key=descriptor.get('net_key'))
+            if store is not None:
+                authorize()
+                self.catalog.transition(allocation_id,'PREPARED')
+                self._invalidate_inventory_cache()
+                return self.catalog.get(allocation_id)
             with self.membership_lock:
                 authorize()
                 self.catalog.transition(allocation_id,'PREPARED')
@@ -952,8 +1005,11 @@ class NativeProtocol(AgentProtocol):
 
     def resident_endpoints(self):
         """Endpoints whose cgroup subtree currently holds a process tree."""
-        with self.membership_lock:
+        if getattr(self, 'state_store', None) is not None:
             descriptors=self.catalog.live_descriptors()['descriptors']
+        else:
+            with self.membership_lock:
+                descriptors=self.catalog.live_descriptors()['descriptors']
         result=[]
         for key, descriptor in descriptors.items():
             try:
@@ -967,8 +1023,11 @@ class NativeProtocol(AgentProtocol):
         """Backends mid-transaction across the cell, from the live postmasters."""
         from .neon import ACTIVITY_SQL
         from .readiness import transport
-        with self.membership_lock:
+        if getattr(self, 'state_store', None) is not None:
             descriptors=self.catalog.live_descriptors()['descriptors']
+        else:
+            with self.membership_lock:
+                descriptors=self.catalog.live_descriptors()['descriptors']
         total=0; unknown=0
         for key, descriptor in descriptors.items():
             record=self.journal.inspect(key)
@@ -998,6 +1057,16 @@ class NativeProtocol(AgentProtocol):
                     endpoints_preserved=len(self.resident_endpoints()))
 
     def _exec_self(self):
+        if self.provisional_pool is not None:
+            try:
+                self.provisional_pool.stop()
+            except Exception:
+                pass
+        if getattr(self, 'state_store', None) is not None:
+            try:
+                self.state_store.close()
+            except Exception:
+                pass
         argv=[sys.executable,'-m','lakeon_compute_agent','serve','--manifest',self.manifest_path]
         try:
             os.execv(sys.executable,argv)
@@ -1075,20 +1144,30 @@ class NativeProtocol(AgentProtocol):
                 raise ValueError()
         except (ValueError,KeyError,TypeError):
             raise ProtocolError('INVALID_START_FAST',400) from None
+        store = getattr(self, 'state_store', None)
         with self.endpoint_lock(allocation_id):
             peer_check()
             self.gate.check(command)
             if not self.pressure_safe(): raise ProtocolError('HOST_PRESSURE_UNSAFE')
-            existing=self.journal.inspect(allocation_id)
-            if existing is not None:
-                if existing['state'] in ('REVOKED','STOPPED'):
-                    raise ProtocolError('ALLOCATION_REVOKED',409)
-                raise ProtocolError('NO_PROVISIONAL_SLOT',409)
-            slot_record=self.provisional_pool.claim(allocation_id,runtime_digest)
+            if store is not None:
+                slot_record=self.provisional_pool.claim(
+                    allocation_id,
+                    runtime_digest,
+                    owner_key=allocation.owner_key,
+                    target_ns_fn=lambda s, nk: self.sandbox.names(allocation.identity, s, net_key=nk)[0],
+                )
+            else:
+                existing=self.journal.inspect(allocation_id)
+                if existing is not None:
+                    if existing['state'] in ('REVOKED','STOPPED'):
+                        raise ProtocolError('ALLOCATION_REVOKED',409)
+                    raise ProtocolError('NO_PROVISIONAL_SLOT',409)
+                slot_record=self.provisional_pool.claim(allocation_id,runtime_digest)
             if slot_record is None:
                 raise ProtocolError('NO_PROVISIONAL_SLOT',409)
             prov_id=slot_record['prov_id']
             slot=int(slot_record['slot'])
+            slot_epoch=slot_record.get('slot_epoch')
             incarnation=slot_record['incarnation']
             net_key=slot_record.get('net_key')
             prov_launch,prov_unit=self.provisional_pool.build_prov_unit(
@@ -1128,13 +1207,14 @@ class NativeProtocol(AgentProtocol):
                                               spec_digest=descriptor['execution_ref'])
                 config=configure({k:v for k,v in request['compute_config'].items() if k!='runtime_services'},original_alloc,launch)
                 parent=Path(launch.work_directory).parent
-                if services is not None: atomic_private_json(parent/'services.json',services,launch.uid)
-                atomic_private_json(launch.config_path,config,launch.uid)
+                if services is not None: atomic_private_json(parent/'services.json',services,launch.uid,sync_dir=False)
+                atomic_private_json(launch.config_path,config,launch.uid,sync_dir=False)
                 prov_ns = self.sandbox.names(prov_launch.identity, slot, net_key=net_key)[0]
                 target_ns = self.sandbox.names(launch.identity, slot, net_key=net_key)[0]
-                with self.membership_lock:
-                    self._in_flight_namespaces.add(prov_ns)
-                    self._in_flight_namespaces.add(target_ns)
+                if store is None:
+                    with self.membership_lock:
+                        self._in_flight_namespaces.add(prov_ns)
+                        self._in_flight_namespaces.add(target_ns)
                 try:
                     # 1. Migrate cgroup. For fractional plans (< 1cu), apply a temporary 1cu
                     # startup boost during POST /configure + READINESS_SQL and tighten back
@@ -1184,6 +1264,7 @@ class NativeProtocol(AgentProtocol):
                     # 4. Wait for PostgreSQL READINESS_SQL and verify tenant/timeline identity.
                     query,kind=transport(launch,READINESS_SQL,prefer=self.manifest.get('readiness_transport'))
                     self.readiness_transport=kind
+                    poll_sleep = 0.008
                     while True:
                         remaining=deadline-time.monotonic()
                         if remaining<=0:
@@ -1195,7 +1276,8 @@ class NativeProtocol(AgentProtocol):
                         except NeonError as error:
                             if error.code!='PG_NOT_READY':
                                 raise
-                            time.sleep(min(0.05,max(0.0,deadline-time.monotonic())))
+                            time.sleep(min(poll_sleep,max(0.0,deadline-time.monotonic())))
+                            poll_sleep = min(0.040, poll_sleep * 1.8)
                             continue
                         verify_observation(observation,original_alloc,launch)
                         break
@@ -1203,13 +1285,29 @@ class NativeProtocol(AgentProtocol):
                     if startup_boosted:
                         self.driver.driver.update_limits_phase1(target_unit, target_unit.limits)
                         self.driver.driver.update_limits_phase2(target_unit, target_unit.limits)
-                    # 5. Atomic commit into Catalog + AgentJournal ONLY after PG is verified ready.
-                    with self.membership_lock:
-                        peer_check()
-                        committed=self.catalog.reserve_at_slot(allocation_id,request_hash,slot,lambda _s: descriptor)
-                        record=self.journal.claim(original_alloc,runtime_digest=runtime_digest)
-                        self.provisional_pool.mark_claimed(prov_id,allocation_id)
+                    # 5. Single atomic WAL commit into cell_state.sqlite (no membership_lock stall).
+                    if store is not None:
+                        committed, record = store.commit_fast_start(
+                            original_alloc,
+                            request_hash,
+                            slot,
+                            slot_epoch,
+                            prov_id,
+                            descriptor,
+                            target_ns,
+                            runtime_digest=runtime_digest,
+                            peer_check=peer_check,
+                        )
                         self._invalidate_inventory_cache()
+                        self.provisional_pool.write_metrics()
+                        self.provisional_pool.request_replenish()
+                    else:
+                        with self.membership_lock:
+                            peer_check()
+                            committed=self.catalog.reserve_at_slot(allocation_id,request_hash,slot,lambda _s: descriptor)
+                            record=self.journal.claim(original_alloc,runtime_digest=runtime_digest)
+                            self.provisional_pool.mark_claimed(prov_id,allocation_id)
+                            self._invalidate_inventory_cache()
                     bind_ms = int((time.monotonic() - t_start) * 1000)
                     return dict(
                         api_version=1,
@@ -1231,9 +1329,10 @@ class NativeProtocol(AgentProtocol):
                                 pg_port=launch.routing_port or launch.pg_port),
                     )
                 finally:
-                    with self.membership_lock:
-                        self._in_flight_namespaces.discard(prov_ns)
-                        self._in_flight_namespaces.discard(target_ns)
+                    if store is None:
+                        with self.membership_lock:
+                            self._in_flight_namespaces.discard(prov_ns)
+                            self._in_flight_namespaces.discard(target_ns)
             except Exception as exc:
                 err_msg = f'{type(exc).__name__}: {exc}'[:240]
                 self.provisional_pool._last_claim_error = err_msg
@@ -1268,15 +1367,16 @@ def main(argv=None):
             from .identities import ensure_identities
             ensure_identities(manifest['uid_base'],host.max_slots,provision=True)
             return
+        from .state_store import CellStateStore
         if args.action=='initialize':
-            AgentJournal.initialize(state/'journal.sqlite',host)
-            Catalog.initialize(state/'catalog.sqlite')
+            CellStateStore.initialize(state/'cell_state.sqlite',host)
             (state/'locks').mkdir(mode=0o700,exist_ok=True)
             return
-        journal=AgentJournal(state/'journal.sqlite',host)
-        catalog=Catalog(state/'catalog.sqlite')
+        store=CellStateStore(state/'cell_state.sqlite',host)
+        journal=AgentJournal.from_store(store)
+        catalog=Catalog.from_store(store)
         sandbox=Sandbox(manifest)
-        protocol=NativeProtocol(manifest,journal,catalog,sandbox,state/'locks')
+        protocol=NativeProtocol(manifest,journal,catalog,sandbox,state/'locks',state_store=store)
         protocol.manifest_path=str(Path(args.manifest).resolve())
         preflight(manifest,host)
         if args.action=='check': return

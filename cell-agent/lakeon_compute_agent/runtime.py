@@ -211,8 +211,49 @@ class Catalog:
                 allocations.append(dict(identity=desc['allocation']['identity'], state=state))
             return dict(revision=revision, allocations=allocations, descriptors=descriptors)
 
+    @classmethod
+    def from_store(cls, store):
+        return _StoreBackedCatalog(store)
 
-def atomic_private_json(path,value,uid=0):
+
+class _StoreBackedCatalog(Catalog):
+    """`Catalog` view backed by unified `CellStateStore` (`cell_state.sqlite`)."""
+
+    def __init__(self, store):
+        self.store = store
+        self.path = store.path
+
+    def get(self, allocation_id):
+        return self.store.catalog_get(allocation_id)
+
+    def cancel_missing(self, allocation, authorize):
+        return self.store.catalog_cancel_missing(allocation, authorize)
+
+    def reserve(self, allocation_id, request_hash, max_slots, build, held_slots=(), target_ns_fn=None):
+        return self.store.catalog_reserve(
+            allocation_id, request_hash, max_slots, build,
+            held_slots=held_slots, target_ns_fn=target_ns_fn,
+        )
+
+    def used_slots(self):
+        return self.store.catalog_used_slots()
+
+    def reserve_at_slot(self, allocation_id, request_hash, slot, build, target_ns=None):
+        return self.store.catalog_reserve_at_slot(
+            allocation_id, request_hash, slot, build, target_ns=target_ns,
+        )
+
+    def transition(self, allocation_id, state):
+        return self.store.catalog_transition(allocation_id, state)
+
+    def inventory(self):
+        return self.store.catalog_inventory()
+
+    def live_descriptors(self):
+        return self.store.catalog_live_descriptors()
+
+
+def atomic_private_json(path,value,uid=0,sync_dir=True):
     path=Path(path)
     temporary=path.with_name(path.name+'.pending')
     fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -224,7 +265,8 @@ def atomic_private_json(path,value,uid=0):
             os.fchown(stream.fileno(),uid,uid)
             os.fsync(stream.fileno())
         os.replace(temporary,path)
-        Catalog.sync(path.parent)
+        if sync_dir:
+            Catalog.sync(path.parent)
     except BaseException:
         # A failed write is not a prepared config; no partial file is consumed.
         if temporary.exists(): temporary.unlink()
