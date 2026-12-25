@@ -185,9 +185,9 @@ class P02OptimizationTests(unittest.TestCase):
 
     def test_memory_high_floor_and_cap_for_fractional_plans(self):
         from lakeon_compute_agent.resources import MEMORY_HIGH_MIN_BYTES, MIB, cell_limits
-        self.assertEqual(96 * MIB, MEMORY_HIGH_MIN_BYTES)
+        self.assertEqual(448 * MIB, MEMORY_HIGH_MIN_BYTES)
         q = cell_limits('0.25', 64)
-        self.assertEqual(96 * MIB, q.memory_high_bytes)
+        self.assertEqual(448 * MIB, q.memory_high_bytes)
         self.assertLessEqual(q.memory_min_bytes, q.memory_high_bytes)
         self.assertLessEqual(q.memory_high_bytes, q.memory_max_bytes)
         # Tiny hypothetical plan still respects memory.low <= memory.high <= memory.max.

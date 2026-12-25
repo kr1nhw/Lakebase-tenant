@@ -20,15 +20,19 @@ CPU_PERIOD_US = 100000
 DEFAULT_CPU_HEADROOM = Fraction(1, 5)
 DEFAULT_MEMORY_HEADROOM = Fraction(1, 5)
 # §5.3: memory.low / memory.high / memory.max per CU, plus the pids budget.
-# Small fractional plans (e.g. 0.25cu) still pay a fixed baseline for compute_ctl +
-# postgres + extension startup (~55-80 MiB RSS with swap disabled); enforce a 96 MiB
-# memory.high floor (bounded by memory.max) so fractional endpoints never hit cgroup v2
-# memory.high throttling during normal operation.
-MEMORY_LOW_PER_CU = 96 * MIB
-MEMORY_HIGH_PER_CU = 192 * MIB
-MEMORY_HIGH_MIN_BYTES = 96 * MIB
+# Because memory.swap.max = 0, neither anon (backend/postmaster/compute_ctl private RSS,
+# work_mem, maintenance_work_mem, extension caches) nor shmem (shared_buffers, wal_buffers,
+# lock/proc tables) can be reclaimed by the kernel. Setting memory.high below peak
+# anon + shmem traps endpoints in mem_cgroup_handle_over_high throttling without hitting
+# memory.max to trigger S4 failover. Set memory.high to max(448 MiB, 1792 MiB * CU)
+# (~73% of memory.max) so clean file cache is reclaimed smoothly while real overruns hit
+# memory.max -> S4 prewarmed-slot recovery. Base PIDs account for bwrap + compute_ctl +
+# Tokio worker threads + PG background processes (~16-22 base PIDs).
+MEMORY_LOW_PER_CU = 256 * MIB
+MEMORY_HIGH_PER_CU = 1792 * MIB
+MEMORY_HIGH_MIN_BYTES = 448 * MIB
 MEMORY_MAX_PER_CU = 2 * GIB
-PIDS_BASE = 8
+PIDS_BASE = 24
 PIDS_PER_CONNECTION = 3
 # cpu.weight is the share knob: 100 x plan_cu, bounded by the kernel's [1, 10000].
 CPU_WEIGHT_PER_CU = 100
@@ -149,10 +153,10 @@ def cell_limits(plan_cu, max_connections, *, cpu_headroom=DEFAULT_CPU_HEADROOM,
 
     cpu.max          = (1 + x) x plan_cu                     -> cpu_max_millis
     cpu.weight       = 100 x plan_cu
-    memory.low       = 96 MiB x plan_cu                      -> memory_min_bytes
-    memory.high      = max(96 MiB, 192 MiB x plan_cu)        (capped at memory.max)
+    memory.low       = 256 MiB x plan_cu                     -> memory_min_bytes
+    memory.high      = max(448 MiB, 1792 MiB x plan_cu)      (capped at memory.max)
     memory.max       = (1 + x_m) x 2 GiB x plan_cu
-    pids.max         = 8 + 3 x max_connections               -> tasks_max
+    pids.max         = 24 + 3 x max_connections              -> tasks_max
     """
     plan = _rational(plan_cu, 'plan_cu')
     x_cpu = _rational(cpu_headroom, 'cpu_headroom')
@@ -161,12 +165,20 @@ def cell_limits(plan_cu, max_connections, *, cpu_headroom=DEFAULT_CPU_HEADROOM,
             or not 1 <= max_connections <= 4096:
         raise ValueError('Invalid max_connections')
     weight = int(CPU_WEIGHT_PER_CU * plan + Fraction(1, 2))
+    high_per_cu = MEMORY_HIGH_PER_CU
+    high_min = MEMORY_HIGH_MIN_BYTES
+    env_high_per_cu = os.environ.get('LAKEBASE_MEMORY_HIGH_PER_CU_MIB', '').strip()
+    if env_high_per_cu.isdigit() and int(env_high_per_cu) >= 32:
+        high_per_cu = int(env_high_per_cu) * MIB
+    env_high_min = os.environ.get('LAKEBASE_MEMORY_HIGH_MIN_MIB', '').strip()
+    if env_high_min.isdigit() and int(env_high_min) >= 32:
+        high_min = int(env_high_min) * MIB
     # cgroup v2 rounds byte limits down to the page size; derive the same
     # value here so the kernel readback is an exact equality, not a guess.
     memory_max_bytes = _page_aligned(_rounded((1 + x_mem) * MEMORY_MAX_PER_CU * plan))
     memory_high_bytes = min(
         memory_max_bytes,
-        max(_page_aligned(MEMORY_HIGH_MIN_BYTES), _page_aligned(_rounded(MEMORY_HIGH_PER_CU * plan))),
+        max(_page_aligned(high_min), _page_aligned(_rounded(high_per_cu * plan))),
     )
     memory_min_bytes = min(
         memory_high_bytes,

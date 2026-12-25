@@ -29,28 +29,32 @@ class CellLimitsTest(unittest.TestCase):
         files = limits.cgroup_v2_files
         self.assertEqual('120000 100000', files['cpu.max'], 'kappa_cu = 1.2')
         self.assertEqual('100', files['cpu.weight'])
-        self.assertEqual(str(96 * MIB), files['memory.low'])
-        self.assertEqual(str(192 * MIB), files['memory.high'])
+        self.assertEqual(str(256 * MIB), files['memory.low'])
+        self.assertEqual(str(1792 * MIB), files['memory.high'])
         self.assertEqual(str(_page_aligned(int(2.4 * 1024**3))), files['memory.max'])
         self.assertEqual('0', files['memory.swap.max'])
         self.assertEqual('1', files['memory.oom.group'])
-        self.assertEqual(str(8 + 3 * 6), files['pids.max'])
+        self.assertEqual(str(24 + 3 * 6), files['pids.max'])
 
     def test_fractional_plan_scales_every_knob_together(self):
         quarter = cell_limits(0.25, 6)
         half = cell_limits(0.5, 6)
         whole = cell_limits(1, 6)
+        two = cell_limits(2, 6)
+        four = cell_limits(4, 6)
         self.assertEqual(300, quarter.cpu_max_millis)
         self.assertEqual(25, quarter.cpu_weight)
-        self.assertEqual(8 + 3 * 6, quarter.tasks_max, 'pids follows connections, not the plan')
+        self.assertEqual(24 + 3 * 6, quarter.tasks_max, 'pids follows connections, not the plan')
         # memory.max and memory.low scale linearly with the plan up to kernel page alignment.
         for name in ('memory_max_bytes', 'memory_min_bytes'):
             self.assertLessEqual(abs(getattr(quarter, name) * 4 - getattr(whole, name)), 4 * PAGE_SIZE,
                                  name)
-        # memory.high enforces a 96 MiB floor so 0.25cu endpoints never hit cgroup v2 throttling.
-        self.assertEqual(96 * MIB, quarter.memory_high_bytes)
-        self.assertEqual(96 * MIB, half.memory_high_bytes)
-        self.assertEqual(192 * MIB, whole.memory_high_bytes)
+        # memory.high sits above max_expected(anon + shmem) (~73% of memory.max) with a 448 MiB floor.
+        self.assertEqual(448 * MIB, quarter.memory_high_bytes)
+        self.assertEqual(896 * MIB, half.memory_high_bytes)
+        self.assertEqual(1792 * MIB, whole.memory_high_bytes)
+        self.assertEqual(3584 * MIB, two.memory_high_bytes)
+        self.assertEqual(7168 * MIB, four.memory_high_bytes)
 
     def test_every_derived_byte_limit_is_page_aligned_for_exact_readback(self):
         for plan in (0.25, 0.5, 1, 2, 4, 16):
@@ -74,6 +78,15 @@ class CellLimitsTest(unittest.TestCase):
     def test_unknown_keys_cannot_enter_a_subtree(self):
         files = cell_limits(1, 6).cgroup_v2_files
         self.assertTrue(set(files) <= set(LIMIT_FILES) | {'cpu.weight', 'cpuset.cpus'})
+
+    def test_env_overrides_adjust_memory_high_within_max_ceiling(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {
+            'LAKEBASE_MEMORY_HIGH_PER_CU_MIB': '1536',
+            'LAKEBASE_MEMORY_HIGH_MIN_MIB': '384',
+        }):
+            self.assertEqual(384 * MIB, cell_limits(0.25, 25).memory_high_bytes)
+            self.assertEqual(1536 * MIB, cell_limits(1, 60).memory_high_bytes)
 
 
 class ApprovedCapacityTest(unittest.TestCase):
@@ -137,6 +150,9 @@ class CgroupDriverSurfaceTest(unittest.TestCase):
         (ep / 'cgroup.events').write_text('populated 1\nfrozen 0\n')
         (ep / 'cpu.stat').write_text('usage_usec 1234\nnr_periods 10\nnr_throttled 2\nthrottled_usec 500\n')
         (ep / 'memory.current').write_text('4096\n')
+        (ep / 'memory.peak').write_text('8192\n')
+        (ep / 'memory.high').write_text('469762048\n')
+        (ep / 'memory.max').write_text('644245094\n')
         (ep / 'memory.stat').write_text('anon 1024\nfile 2048\nshmem 512\n')
         (ep / 'memory.events').write_text('high 3\noom 0\noom_kill 0\n')
         (ep / 'pids.current').write_text('7\n')
@@ -145,6 +161,9 @@ class CgroupDriverSurfaceTest(unittest.TestCase):
         report = driver.resources(_unit(self.identity))
         self.assertTrue(report['resident'])
         self.assertEqual(1234, report['cpu_stat']['usage_usec'])
+        self.assertEqual(8192, report['memory_peak_bytes'])
+        self.assertEqual(469762048, report['memory_high_bytes'])
+        self.assertEqual(644245094, report['memory_max_bytes'])
         self.assertEqual(1024, report['memory_anon_bytes'])
         self.assertEqual(2048, report['memory_file_bytes'])
         self.assertEqual(512, report['memory_shmem_bytes'])
@@ -153,6 +172,25 @@ class CgroupDriverSurfaceTest(unittest.TestCase):
         self.assertAlmostEqual(1.5, report['cpu_pressure']['some']['avg10'])
         missing = driver.resources(_unit(replace(self.identity, allocation_id='endpoint-b')))
         self.assertFalse(missing['resident'])
+
+    def test_stop_records_oom_memory_events_and_peak_before_removing_slot(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        root = Path(tempfile.mkdtemp())
+        work = Path(tempfile.mkdtemp())
+        ep = root / CELL_SLICE / 'ep-endpoint-a'
+        ep.mkdir(parents=True)
+        (ep / 'cgroup.events').write_text('populated 0\nfrozen 0\n')
+        (ep / 'cgroup.procs').write_text('')
+        (ep / 'memory.events').write_text('low 0\nhigh 12\nmax 4995\noom 1\noom_kill 4\noom_group_kill 1\n')
+        (ep / 'memory.peak').write_text('314572800\n')
+        driver = CgroupDriver(self.host, work, root=root)
+        with patch.object(driver, '_locked', side_effect=lambda _s: nullcontext()), \
+                patch.object(driver, '_remove_slot', side_effect=lambda _s, p: [c.unlink() for c in p.iterdir()] and p.rmdir()):
+            evidence = driver.stop(_unit(self.identity))
+        self.assertTrue(evidence['abnormal_oom'])
+        self.assertEqual(4, evidence['memory_events']['oom_kill'])
+        self.assertEqual(314572800, evidence['memory_peak_bytes'])
 
 
 class ParkingTest(unittest.TestCase):

@@ -121,11 +121,11 @@ Per-endpoint cgroup v2 ceilings are derived from `plan_cu` and `max_connections`
 | :--- | :--- |
 | `cpu.max` | `(1 + 0.2) * plan_cu` cores per `100 ms` period |
 | `cpu.weight` | `100 * plan_cu` (clamped to `[1, 10000]`) |
-| `memory.low` | `96 MiB * plan_cu` |
-| `memory.high` | `max(96 MiB, 192 MiB * plan_cu)` (capped at `memory.max`) |
+| `memory.low` | `256 MiB * plan_cu` (capped at `memory.high`) |
+| `memory.high` | `max(448 MiB, 1792 MiB * plan_cu)` (capped at `memory.max`) |
 | `memory.max` | `(1 + 0.2) * 2 GiB * plan_cu` |
 | `memory.swap.max` | `0` (`memory.oom.group = 1`) |
-| `pids.max` | `8 + 3 * max_connections` |
+| `pids.max` | `24 + 3 * max_connections` |
 
 ## Quick Start
 

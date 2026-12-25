@@ -204,8 +204,9 @@ class CellStateStoreTests(unittest.TestCase):
             target_ns_fn=lambda s, _nk: f'ns-target-{s}',
         )
         self.assertIsNotNone(claimed)
+        cslot = claimed['slot']
         # Both prov_ns and target_ns are fenced in cell_slots during PROV_CLAIMING.
-        self.assertLessEqual({'ns-prov-0', 'ns-target-0'}, self.store.active_slot_namespaces())
+        self.assertLessEqual({f'ns-prov-{cslot}', f'ns-target-{cslot}'}, self.store.active_slot_namespaces())
 
         # Control plane sends pre-emptive STOP/revoke while POST /configure is still in flight.
         spec = self._spec(99)
@@ -215,27 +216,28 @@ class CellStateStoreTests(unittest.TestCase):
             self.store.commit_fast_start(
                 spec=spec,
                 request_hash='req-99',
-                slot=claimed['slot'],
+                slot=cslot,
                 expected_epoch=claimed['slot_epoch'],
                 prov_id='prov-race',
-                descriptor={'slot': 0, 'allocation': {'identity': {'allocation_id': 'alloc-99'}}},
-                target_ns='ns-target-0',
+                descriptor={'slot': cslot, 'allocation': {'identity': {'allocation_id': 'alloc-99'}}},
+                target_ns=f'ns-target-{cslot}',
                 runtime_digest='b' * 32,
             )
         self.assertEqual('ALLOCATION_REVOKED', ctx.exception.code)
 
         # Recycle keeps OS namespaces fenced until prov_finish_release runs.
         self.assertTrue(self.store.prov_begin_recycle('prov-race'))
-        self.assertLessEqual({'ns-prov-0', 'ns-target-0'}, self.store.active_slot_namespaces())
+        self.assertLessEqual({f'ns-prov-{cslot}', f'ns-target-{cslot}'}, self.store.active_slot_namespaces())
         self.store.prov_finish_release('prov-race')
         self.assertEqual(set(), self.store.active_slot_namespaces())
 
     def test_two_phase_stop_fences_slot_until_atomic_release_and_retains_tombstone(self):
         spec = self._spec(7)
+        # Bound max_slots=2 so random slot selection across the 2 slots deterministically proves fencing.
         desc = self.catalog.reserve(
             'alloc-7',
             'hash-7',
-            self.host.max_slots,
+            2,
             lambda s: {
                 'slot': s,
                 'pg_host': '10.43.49.22',
@@ -253,40 +255,65 @@ class CellStateStoreTests(unittest.TestCase):
             },
             target_ns_fn=lambda s, _d: f'ns-cold-{s}',
         )
-        self.assertEqual(0, desc['slot'])
-        self.assertIn('ns-cold-0', self.store.active_slot_namespaces())
+        first_slot = desc['slot']
+        self.assertIn(first_slot, {0, 1})
+        self.assertIn(f'ns-cold-{first_slot}', self.store.active_slot_namespaces())
         self.catalog.transition('alloc-7', 'PREPARED')
         self.journal.claim(spec)
 
-        # Begin STOP: slot moves to STOPPING so no concurrent reserve can grab slot 0 during OS teardown.
+        # Begin STOP: first_slot moves to STOPPING so no concurrent reserve can grab it during OS teardown.
         self.journal.revoke(spec.identity)
-        self.store.begin_stop_slot('alloc-7', target_ns='ns-cold-0')
-        self.assertIn('ns-cold-0', self.store.active_slot_namespaces())
+        self.store.begin_stop_slot('alloc-7', target_ns=f'ns-cold-{first_slot}')
+        self.assertIn(f'ns-cold-{first_slot}', self.store.active_slot_namespaces())
         next_desc = self.catalog.reserve(
             'alloc-8',
             'hash-8',
-            self.host.max_slots,
+            2,
             lambda s: {'slot': s, 'allocation': {'identity': {'allocation_id': 'alloc-8'}}},
         )
-        self.assertEqual(1, next_desc['slot'])  # Slot 0 is fenced in STOPPING!
+        other_slot = 1 - first_slot
+        self.assertEqual(other_slot, next_desc['slot'])  # first_slot is fenced in STOPPING!
+        with self.assertRaises(ProtocolError) as exhausted_ctx:
+            self.catalog.reserve('alloc-extra', 'hash-extra', 2, lambda s: {})
+        self.assertEqual('HOST_CAPACITY_EXHAUSTED', exhausted_ctx.exception.code)
 
-        # Atomic stop completion frees slot 0 while keeping alloc-7 STOPPED tombstone forever.
+        # Atomic stop completion frees first_slot while keeping alloc-7 STOPPED tombstone forever.
         self.store.commit_stop_atomic(spec.identity, 'e' * 64)
-        self.assertNotIn('ns-cold-0', self.store.active_slot_namespaces())
+        self.assertNotIn(f'ns-cold-{first_slot}', self.store.active_slot_namespaces())
         self.assertEqual('STOPPED', self.journal.inspect('alloc-7')['state'])
         self.assertEqual('STOPPED', self.catalog.get('alloc-7')['state'])
 
-        # Slot 0 is now reusable by a brand-new endpoint, while alloc-7 stays permanently fenced.
+        # first_slot is now the only FREE slot in [0, 2), reusable by a brand-new endpoint,
+        # while alloc-7 stays permanently fenced.
         reused = self.catalog.reserve(
             'alloc-9',
             'hash-9',
-            self.host.max_slots,
+            2,
             lambda s: {'slot': s, 'allocation': {'identity': {'allocation_id': 'alloc-9'}}},
         )
-        self.assertEqual(0, reused['slot'])
+        self.assertEqual(first_slot, reused['slot'])
         with self.assertRaises(ProtocolError) as ctx:
-            self.catalog.reserve('alloc-7', 'hash-7', self.host.max_slots, lambda s: {})
+            self.catalog.reserve('alloc-7', 'hash-7', 2, lambda s: {})
         self.assertEqual('ALLOCATION_REVOKED', ctx.exception.code)
+
+    def test_random_slot_allocation_spreads_across_pool(self):
+        picked = set()
+        for idx in range(12):
+            prov_id = f'prov-rnd-{idx}'
+            res = self.store.prov_reserve_free_slot(
+                prov_id=prov_id,
+                incarnation=f'inc-{idx}',
+                runtime_digest='d' * 32,
+                net_key_fn=lambda s: f'nk-{s}',
+                prov_ns_fn=lambda s, _nk: f'ns-{s}',
+                created_at_ms=1000 + idx,
+            )
+            self.assertIsNotNone(res)
+            picked.add(res['slot'])
+            # Immediately release so all 32 slots are FREE again on the next draw.
+            self.store.prov_finish_release(prov_id)
+        # With uniform random selection over 32 slots across 12 independent draws, P(|picked| == 1) = (1/32)^11.
+        self.assertGreater(len(picked), 1)
 
     def test_nested_write_tx_stop_commit_hook_atomicity(self):
         # Exercises the exact `with store.write_tx(): journal.complete_stop(...) + catalog.transition('STOPPED')`

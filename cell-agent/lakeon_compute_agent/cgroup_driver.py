@@ -708,10 +708,24 @@ class CgroupDriver:
                 raise DriverError('PROCESS_IDENTITY_CHANGED')
             path = self.slot_path(spec)
             previous = None
-            if path.is_dir() and self._populated(path):
-                previous = self._receipt(spec, path)
-                if receipt is not None and receipt != previous:
-                    raise DriverError('PROCESS_IDENTITY_CHANGED')
+            mem_events = {}
+            mem_peak = None
+            if path.is_dir():
+                try:
+                    mem_events = {
+                        k: int(v) for k, v in
+                        (ln.split() for ln in (path / 'memory.events').read_text().splitlines() if len(ln.split()) == 2)
+                    }
+                except (OSError, ValueError):
+                    mem_events = {}
+                try:
+                    mem_peak = int((path / 'memory.peak').read_text().strip())
+                except (OSError, ValueError):
+                    mem_peak = None
+                if self._populated(path):
+                    previous = self._receipt(spec, path)
+                    if receipt is not None and receipt != previous:
+                        raise DriverError('PROCESS_IDENTITY_CHANGED')
             self._kill_tree(spec, path)
             self._remove_slot(spec, path)
             evidence = dict(identity=asdict(spec.identity), unit_name=spec.unit_name,
@@ -721,6 +735,11 @@ class CgroupDriver:
                             previous_process=asdict(previous) if previous is not None else None)
             evidence['evidence_digest'] = hashlib.sha256(
                 json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if mem_events:
+                evidence['memory_events'] = mem_events
+                evidence['abnormal_oom'] = bool(mem_events.get('oom_kill', 0) or mem_events.get('oom', 0))
+            if mem_peak is not None:
+                evidence['memory_peak_bytes'] = mem_peak
             return evidence
 
     def _kill_tree(self, spec, path):
@@ -811,6 +830,9 @@ class CgroupDriver:
             resident=self._populated(path),
             cpu_stat=numbers('cpu.stat'),
             memory_current_bytes=single('memory.current'),
+            memory_peak_bytes=single('memory.peak'),
+            memory_high_bytes=single('memory.high'),
+            memory_max_bytes=single('memory.max'),
             memory_anon_bytes=memory_stat.get('anon'),
             memory_file_bytes=memory_stat.get('file'),
             memory_shmem_bytes=memory_stat.get('shmem'),

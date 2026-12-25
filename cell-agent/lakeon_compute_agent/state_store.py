@@ -498,7 +498,7 @@ class CellStateStore:
 
             slot = None
             for row in db.execute(
-                "SELECT slot FROM cell_slots WHERE state='FREE' AND slot<? ORDER BY slot ASC",
+                "SELECT slot FROM cell_slots WHERE state='FREE' AND slot<? ORDER BY RANDOM()",
                 (max_slots,),
             ):
                 candidate = int(row['slot'])
@@ -1030,7 +1030,7 @@ class CellStateStore:
                                net_key_fn, prov_ns_fn, created_at_ms: int) -> dict | None:
         with self.write_tx() as db:
             row = db.execute(
-                "SELECT slot,slot_epoch FROM cell_slots WHERE state='FREE' AND slot<? ORDER BY slot ASC LIMIT 1",
+                "SELECT slot,slot_epoch FROM cell_slots WHERE state='FREE' AND slot<? ORDER BY RANDOM() LIMIT 1",
                 (self.host.max_slots,),
             ).fetchone()
             if row is None:
@@ -1085,7 +1085,7 @@ class CellStateStore:
     def prov_claim(self, allocation_id: str, target_digest: str | None,
                    now_ms: int, owner_key: str | None = None,
                    target_ns_fn=None) -> dict | None:
-        """Micro-Tx 1 of `start_fast`: pop FIFO `PROV_IDLE` slot & fence `target_ns` in `cell_slots`."""
+        """Micro-Tx 1 of `start_fast`: pop random `PROV_IDLE` slot & fence `target_ns` in `cell_slots`."""
         with self.write_tx() as db:
             meta = db.execute('SELECT quarantined FROM host_metadata WHERE id=1').fetchone()
             if meta['quarantined']:
@@ -1111,13 +1111,13 @@ class CellStateStore:
             if target_digest:
                 row = db.execute(
                     "SELECT * FROM cell_slots INDEXED BY idx_cell_slots_state_fifo "
-                    "WHERE state='PROV_IDLE' AND runtime_digest=? ORDER BY created_at_ms ASC, slot ASC LIMIT 1",
+                    "WHERE state='PROV_IDLE' AND runtime_digest=? ORDER BY RANDOM() LIMIT 1",
                     (target_digest,),
                 ).fetchone()
             else:
                 row = db.execute(
                     "SELECT * FROM cell_slots INDEXED BY idx_cell_slots_state_fifo "
-                    "WHERE state='PROV_IDLE' ORDER BY created_at_ms ASC, slot ASC LIMIT 1"
+                    "WHERE state='PROV_IDLE' ORDER BY RANDOM() LIMIT 1"
                 ).fetchone()
             if row is None:
                 return None
