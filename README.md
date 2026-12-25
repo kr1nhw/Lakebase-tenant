@@ -43,9 +43,10 @@ flowchart TB
 ### Core Capabilities
 
 - **Process & Filesystem Isolation**: Every endpoint executes inside a `bubblewrap` (`bwrap`) sandbox under a dedicated unprivileged UID/GID (`uid_base + slot`), with a read-only PostgreSQL/Neon runtime bundle bound at `/opt/neon` and a private per-slot work directory (`0711` parent, `0700` slot workdir).
-- **Resource Isolation (`cgroup` v2)**: Under the default `cgroup` driver, each endpoint receives a dedicated cgroup v2 subtree (`cell.slice/ep-<allocation_id>`) with plan-derived `cpu.max`, `cpu.weight`, `memory.low`/`high`/`max` (including a `96 MiB` `memory.high` floor and temporary `1 CU` startup boost for fractional plans), `memory.swap.max=0`, `memory.oom.group=1`, and `pids.max`. A legacy `systemd` driver is also supported on native hosts without cgroup v2 delegation.
+- **Resource Isolation (`cgroup` v2)**: Under the default `cgroup` driver, each endpoint receives a dedicated cgroup v2 subtree (`cell.slice/ep-<allocation_id>`) with plan-derived `cpu.max`, `cpu.weight`, `memory.low`/`high`/`max` (including a `448 MiB` `memory.high` floor and temporary `1 CU` startup boost for fractional plans), `memory.swap.max=0`, `memory.oom.group=1`, and `pids.max`. A legacy `systemd` driver is also supported on native hosts without cgroup v2 delegation.
 - **Network Isolation**: Each endpoint lives in its own Linux network namespace (`lakeon-*`) attached via a veth pair (`lv*`/`ln*`). A single shared `table ip lakeon` nftables `vmap` (`dnat_map` / `fwd_map`) routes `<private_address>:(pg_port_base + slot)` into the slot while enforcing explicit `pg_sources` ingress and `egress` allowlists and dropping IPv6.
-- **Unified Durable State & Fencing**: Allocation claims, catalog descriptors, revocations, tombstones, parking states (`HIBERNATED`, `SUSPENDED`), and provisional slots are persisted in a single embedded SQLite WAL database (`cell_state.sqlite`) with one mutex-guarded writer and lock-free MVCC snapshot readers. All mutating RPCs require a fresh control-plane reconciliation lease (`<= 5 s`) and mutual TLS (`>= 1.2`) with leaf certificate pinning.
+- **Unified Durable State & Four-Tier `S1–S4` Lifecycle**: Allocation claims, catalog descriptors, revocations, tombstones, four-tier endpoint states (`S1 ACTIVE` <-> `S2 RESIDENT_IDLE` -> `S3 HIBERNATED` -> `S4 SUSPENDED/FREE`), and provisional slots are persisted in a single embedded SQLite WAL database (`cell_state.sqlite`) with one mutex-guarded writer and lock-free MVCC snapshot readers. All mutating RPCs require a fresh control-plane reconciliation lease (`<= 5 s`) and mutual TLS (`>= 1.2`) with leaf certificate pinning.
+- **Cell-Autonomous `S1 ↔ S2` Warm Idle (`RESIDENT_IDLE`)**: Idle endpoints automatically transition `S1 -> S2` locally inside `cell-agent` while keeping `postmaster` + `PGC_POSTMASTER` (`shared_buffers`) warm in DRAM and keeping the slot door (`:20000 + slot`) **open**, dropping `cpu.weight = 1` and `memory.low = 0` (while preserving work-conserving `cpu.max = 1.2 * plan_cu` and `memory.swap.max = 0`). Incoming SQL hits the open door immediately (`~8 ms`, zero control-plane wake RPC) and automatically promotes the cgroup back to `S1` (`cpu.weight = 100 * plan_cu`, `memory.low = 256 MiB * plan_cu`). Under cell DRAM pressure (`resident_budget`), oldest-LRU `S2` slots can hibernate to `S3` (`HIBERNATED` on local disk).
 - **Autonomous Provisional Warm Pool (`start-fast`)**: Optional background pool of `Empty`-mode `compute_ctl` slots with pre-provisioned network fabric (`net_key`, 0 ms / 0-fork network reuse) and direct in-process `:55434` HTTP `/configure`. Supports single-round-trip `POST /v1/allocations/{id}/start-fast` binds, parallel replenishment, and automatic budget, memory-pressure, runtime-rotation, and TTL eviction.
 - **High-Concurrency mTLS & Async Cleanup**: Class-sized `ThreadPoolExecutor` (`64` / `128` / `192` workers for `s` / `m` / `l`, up to `256`) with HTTP/1.1 Keep-Alive, bounded overflow queueing (`503 AGENT_BUSY`), and asynchronous retired-workdir reclamation via `WorkDirReaper` (`work_root/.trash/`).
 - **Zero-Downtime Operations**: Graceful `drain` holds shutdown until in-flight PostgreSQL transactions finish, `reload` performs an in-place `os.execv` while preserving running postmasters, and `hibernate` / `reconfigure` support disk-preserving parking and live `PGC_SIGHUP` GUC updates.
@@ -127,6 +128,15 @@ Per-endpoint cgroup v2 ceilings are derived from `plan_cu` and `max_connections`
 | `memory.swap.max` | `0` (`memory.oom.group = 1`) |
 | `pids.max` | `24 + 3 * max_connections` |
 
+### Four-Tier Endpoint Lifecycle (`S1–S4`)
+
+| Tier | `cell_slots.state` | Process & Cgroup Profile | Local Disk (`PGDATA + LFC`) | Door (`pg_port_base + slot`) | Wake / Transition Path |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`S1 · ACTIVE`** | `ACTIVE` | `postmaster` running active queries; `cpu.weight = 100 * CU`, `cpu.max = 1.2 * CU`, `memory.low = 256 MiB * CU`, `swap.max = 0` | Live R/W | Open | Already active (`~8 ms` E2E SQL). |
+| **`S2 · RESIDENT_IDLE`** | `RESIDENT_IDLE` | **Autonomous warm idle**: `postmaster` stays alive holding `shared_buffers` in DRAM; `cpu.weight = 1`, `memory.low = 0`, work-conserving `cpu.max = 1.2 * CU` | Live warm | **Open** | **Automatic in-cell `S1 <-> S2`**: incoming SQL runs immediately (`~8 ms`, zero `/wake_compute` round trip); sampler promotes cgroup back to `S1`. |
+| **`S3 · HIBERNATED`** | `HIBERNATED` | `postmaster` stopped (`0` PIDs, `0` CPU, `0` DRAM) via `resident_budget` LRU or idle hibernate | **Preserved** (`PGDATA + LFC` + `net_key` kept on local NVMe) | Closed (`RST` -> control-plane wake) | **`S3 -> S1` local-disk resume (`~140–165 ms`)**: `POST /v1/allocations/{id}/resume-fast` boots in place with Unix-socket `libpq` readiness (consumes 0 provisional slots). |
+| **`S4 · SUSPENDED`** | `FREE` (released) | `0` PIDs, `0` CPU, `0` DRAM | **Recycled** (`.trash/` -> `FREE`; data in Pageserver + Safekeeper) | Freed | **`S4 -> S1` Pageserver restore (`~236 ms`)**: claims any prewarmed `PROV_IDLE` slot via `POST /v1/allocations/{id}/start-fast` + Pageserver `basebackup`. |
+
 ## Quick Start
 
 ### 1. Build the Container Image
@@ -205,8 +215,10 @@ All endpoints are served over mTLS (`TLS >= 1.2`) on `https://<private_address>:
 | `POST /v1/allocations/{id}/stop` | `STOP` allocation, prove 0 PIDs, clean up netns/workdir, and tombstone |
 | `POST /v1/allocations/{id}/cancel-unprepared` | Cancel an allocation that never completed `prepare` |
 | `GET /v1/allocations/{id}` | Inspect allocation journal state |
-| `POST /v1/allocations/{id}/start-fast` | Claim and bind a warm provisional slot in one round trip |
-| `POST /v1/endpoints/{id}/hibernate` | Stop postmaster while preserving slot, netns, and local disk for fast wake |
+| `POST /v1/allocations/{id}/start-fast` | Claim and bind a warm provisional slot in one round trip (`S4 -> S1`) |
+| `POST /v1/allocations/{id}/resume-fast` | Resume a local-disk `HIBERNATED` (`S3`) slot in place and wait for `libpq` readiness in one round trip (`S3 -> S1`) |
+| `POST /v1/endpoints/{id}/park-s2` | Demote an active resident endpoint to `S2` (`RESIDENT_IDLE`: `cpu.weight=1`, `memory.low=0`, door open) |
+| `POST /v1/endpoints/{id}/hibernate` | Stop postmaster (`S1/S2 -> S3 HIBERNATED`) while preserving slot, netns, and local disk for fast wake |
 | `POST /v1/endpoints/{id}/reconfigure` | Apply allowed `PGC_SIGHUP` PostgreSQL settings and send `SIGHUP` |
 
 ## Observability & Prometheus Metrics

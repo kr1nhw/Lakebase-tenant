@@ -250,6 +250,11 @@ Place `host.json` in a root-owned directory (e.g., `/etc/lakebase-cell/host.json
     "max_replenish_per_tick": 4,
     "compute_jwt_public_jwk_path": "/etc/lakebase-cell/compute-jwk.json",
     "runtime_digest": "<32-or-64-char-hex-digest>"
+  },
+  "s2_idle": {
+    "enabled": true,
+    "idle_seconds": 60.0,
+    "resident_watermark_ratio": 0.75
   }
 }
 ```
@@ -353,9 +358,11 @@ To cut cold-start latency to a single round trip when using `pg_launch: "compute
    - Returns `{fast_path: true, bind_ms, pg: {pg_host, pg_port, tenant_id, timeline_id, mode}, ...}`
 4. If no provisional slot is available (`HTTP 409 {"error": "NO_PROVISIONAL_SLOT"}`), fall back seamlessly to the cold path (`prepare` -> `START` -> `READY`).
 
-### Hibernation & Live Reconfiguration
+### Four-Tier Lifecycle (`S1–S4`), Hibernation & Live Reconfiguration
 
-- **Hibernate** (`POST /v1/endpoints/{id}/hibernate`): Stops the PostgreSQL postmaster and parks the allocation in `HIBERNATED` state while keeping its slot, network namespace, and local disk intact for fast wake via `PUT /v1/allocations/{id}`.
+- **Autonomous `S1 ↔ S2` Warm Idle (`ACTIVE ↔ RESIDENT_IDLE`)**: When `s2_idle.enabled` is true (default), endpoints with `0` external client TCP sessions on `:55433` and idle background CPU for `s2_idle.idle_seconds` automatically transition `S1 -> S2`: `postmaster` and `shared_buffers` remain warm in DRAM and `<private_address>:(pg_port_base + slot)` remains open, while `cell-agent` lowers cgroup `cpu.weight = 1` and `memory.low = 0` (preserving work-conserving `cpu.max = 1.2 * plan_cu`). New SQL traffic hits the open door directly (`~8 ms`) and automatically promotes the slot back to `S1`. You can also trigger `S2` explicitly via `POST /v1/endpoints/{id}/park-s2`.
+- **Local-Disk Hibernate (`S1/S2 -> S3`)** (`POST /v1/endpoints/{id}/hibernate`): Stops the PostgreSQL postmaster (`0` PIDs, `0` DRAM) and parks the allocation in `HIBERNATED` (`S3`) state while keeping its slot, network namespace, and local NVMe `PGDATA + LFC` intact. Resume in one round trip via **`POST /v1/allocations/{id}/resume-fast`** (or `PUT /v1/allocations/{id}` + `POST /v1/allocations/{id}/ready`).
+- **Pageserver Release (`S4`)** (`POST /v1/allocations/{id}/stop`): Frees the local slot and recycles `work_root/<slot>` via `.trash/`; subsequent wakes bind a prewarmed `PROV_IDLE` slot via **`POST /v1/allocations/{id}/start-fast`**.
 - **Reconfigure** (`POST /v1/endpoints/{id}/reconfigure`): Updates allowed `PGC_SIGHUP` settings (`work_mem`, `maintenance_work_mem`, `autovacuum_work_mem`, `temp_buffers`, `effective_cache_size`, `random_page_cost`, `seq_page_cost`, `default_statistics_target`, `log_min_duration_statement`, `log_statement`, `log_lock_waits`, `deadlock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`, `lock_timeout`, `checkpoint_completion_target`, `checkpoint_timeout`, `wal_compression`, `autovacuum_vacuum_scale_factor`, `autovacuum_analyze_scale_factor`, `neon.file_cache_size_limit`) in `config.json` + `postgresql.auto.conf` and sends `SIGHUP` to the postmaster.
 
 ## 6. Deployment Modes
