@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import threading
+import time
 
 from .journal import JournalError, LIVE_STATES
 from .model import AllocationSpec, ComputeIdentity, HostIdentity, canonical, digest, identifier
@@ -30,6 +31,7 @@ SLOT_STATES = (
     'PREPARING',
     'PREPARED',
     'ACTIVE',
+    'RESIDENT_IDLE',
     'HIBERNATED',
     'SUSPENDED',
     'STOPPING',
@@ -106,7 +108,9 @@ class CellStateStore:
                         request_hash TEXT,
                         descriptor_json TEXT,
                         created_at_ms INTEGER,
-                        claiming_since_ms INTEGER
+                        claiming_since_ms INTEGER,
+                        last_active_ms INTEGER,
+                        s2_since_ms INTEGER
                     );
                     CREATE UNIQUE INDEX idx_cell_slots_alloc
                         ON cell_slots(allocation_id) WHERE allocation_id IS NOT NULL;
@@ -362,6 +366,8 @@ class CellStateStore:
                     or type(meta['journal_revision']) is not int or meta['journal_revision'] < 0):
                 raise JournalError('JOURNAL_UNAVAILABLE')
 
+            self._evolve_cell_slots(db)
+
             existing_slots = {r[0] for r in db.execute('SELECT slot FROM cell_slots')}
             missing = [(s,) for s in range(self.host.max_slots) if s not in existing_slots]
             if missing:
@@ -384,6 +390,67 @@ class CellStateStore:
                     self._clear_slot_for_allocation(db, row['id'])
 
     @staticmethod
+    def _evolve_cell_slots(db: sqlite3.Connection):
+        """Upgrade pre-P0.4 `cell_slots` tables in place to widen CHECK(state) for `RESIDENT_IDLE`."""
+        row = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='cell_slots'"
+        ).fetchone()
+        if row is None or row['sql'] is None:
+            return
+        sql = row['sql']
+        if 'RESIDENT_IDLE' in sql and 'last_active_ms' in sql and 's2_since_ms' in sql:
+            return
+        cols = {info[1] for info in db.execute('PRAGMA table_info(cell_slots)')}
+        last_active_expr = 'last_active_ms' if 'last_active_ms' in cols else 'NULL'
+        s2_since_expr = 's2_since_ms' if 's2_since_ms' in cols else 'NULL'
+        db.execute('DROP TABLE IF EXISTS cell_slots_evolving')
+        db.execute(f'''
+            CREATE TABLE cell_slots_evolving (
+                slot INTEGER PRIMARY KEY CHECK(slot>=0),
+                state TEXT NOT NULL CHECK(state IN {SLOT_STATES!r}),
+                slot_epoch INTEGER NOT NULL DEFAULT 0 CHECK(slot_epoch>=0),
+                prov_id TEXT,
+                prov_incarnation TEXT,
+                runtime_digest TEXT,
+                net_key TEXT,
+                prov_ns TEXT,
+                target_ns TEXT,
+                pid INTEGER,
+                allocation_id TEXT,
+                request_hash TEXT,
+                descriptor_json TEXT,
+                created_at_ms INTEGER,
+                claiming_since_ms INTEGER,
+                last_active_ms INTEGER,
+                s2_since_ms INTEGER
+            )
+        ''')
+        db.execute(f'''
+            INSERT INTO cell_slots_evolving (
+                slot, state, slot_epoch, prov_id, prov_incarnation, runtime_digest,
+                net_key, prov_ns, target_ns, pid, allocation_id, request_hash,
+                descriptor_json, created_at_ms, claiming_since_ms, last_active_ms, s2_since_ms
+            )
+            SELECT
+                slot, state, slot_epoch, prov_id, prov_incarnation, runtime_digest,
+                net_key, prov_ns, target_ns, pid, allocation_id, request_hash,
+                descriptor_json, created_at_ms, claiming_since_ms,
+                {last_active_expr}, {s2_since_expr}
+            FROM cell_slots
+        ''')
+        if db.execute('SELECT count(*) FROM cell_slots').fetchone()[0] != \
+                db.execute('SELECT count(*) FROM cell_slots_evolving').fetchone()[0]:
+            raise JournalError('JOURNAL_UNAVAILABLE')
+        db.execute('DROP INDEX IF EXISTS idx_cell_slots_alloc')
+        db.execute('DROP INDEX IF EXISTS idx_cell_slots_prov')
+        db.execute('DROP INDEX IF EXISTS idx_cell_slots_state_fifo')
+        db.execute('DROP TABLE cell_slots')
+        db.execute('ALTER TABLE cell_slots_evolving RENAME TO cell_slots')
+        db.execute('CREATE UNIQUE INDEX idx_cell_slots_alloc ON cell_slots(allocation_id) WHERE allocation_id IS NOT NULL')
+        db.execute('CREATE UNIQUE INDEX idx_cell_slots_prov ON cell_slots(prov_id) WHERE prov_id IS NOT NULL')
+        db.execute('CREATE INDEX idx_cell_slots_state_fifo ON cell_slots(state, created_at_ms, slot)')
+
+    @staticmethod
     def _clear_slot_for_allocation(db: sqlite3.Connection, allocation_id: str):
         db.execute(
             """
@@ -401,7 +468,9 @@ class CellStateStore:
                    request_hash=NULL,
                    descriptor_json=NULL,
                    created_at_ms=NULL,
-                   claiming_since_ms=NULL
+                   claiming_since_ms=NULL,
+                   last_active_ms=NULL,
+                   s2_since_ms=NULL
              WHERE allocation_id=?
             """,
             (allocation_id,),
@@ -707,9 +776,11 @@ class CellStateStore:
                         """,
                         (revision, canonical(asdict(spec)), spec.request_digest, runtime_digest, alloc_id),
                     )
+                    now_ms = int(time.time() * 1000)
                     db.execute(
-                        "UPDATE cell_slots SET state='ACTIVE', slot_epoch=slot_epoch+1 WHERE allocation_id=?",
-                        (alloc_id,),
+                        "UPDATE cell_slots SET state='ACTIVE', slot_epoch=slot_epoch+1, "
+                        "last_active_ms=?, s2_since_ms=NULL WHERE allocation_id=?",
+                        (now_ms, alloc_id),
                     )
                     return self._journal_result(db.execute('SELECT * FROM allocations WHERE id=?', (alloc_id,)).fetchone())
                 if row['request_digest'] != spec.request_digest:
@@ -751,10 +822,12 @@ class CellStateStore:
                     """,
                     (ident_json, spec_json, spec.request_digest, spec.owner_key, revision, runtime_digest, alloc_id),
                 )
+            now_ms = int(time.time() * 1000)
             db.execute(
                 "UPDATE cell_slots SET state='ACTIVE', slot_epoch=slot_epoch+1, "
-                "runtime_digest=COALESCE(?, runtime_digest) WHERE allocation_id=?",
-                (runtime_digest, alloc_id),
+                "runtime_digest=COALESCE(?, runtime_digest), last_active_ms=?, s2_since_ms=NULL "
+                "WHERE allocation_id=?",
+                (runtime_digest, now_ms, alloc_id),
             )
             return self._journal_result(db.execute('SELECT * FROM allocations WHERE id=?', (alloc_id,)).fetchone())
 
@@ -772,7 +845,7 @@ class CellStateStore:
                 if row['journal_state'] in ('REVOKED', 'STOPPED'):
                     db.execute(
                         "UPDATE cell_slots SET state='STOPPING', slot_epoch=slot_epoch+1 "
-                        "WHERE allocation_id=? AND state IN ('PREPARING','PREPARED','ACTIVE','HIBERNATED','SUSPENDED')",
+                        "WHERE allocation_id=? AND state IN ('PREPARING','PREPARED','ACTIVE','RESIDENT_IDLE','HIBERNATED','SUSPENDED')",
                         (alloc_id,),
                     )
                     return self._journal_result(row)
@@ -797,7 +870,7 @@ class CellStateStore:
                 )
             db.execute(
                 "UPDATE cell_slots SET state='STOPPING', slot_epoch=slot_epoch+1 "
-                "WHERE allocation_id=? AND state IN ('PREPARING','PREPARED','ACTIVE','HIBERNATED','SUSPENDED')",
+                "WHERE allocation_id=? AND state IN ('PREPARING','PREPARED','ACTIVE','RESIDENT_IDLE','HIBERNATED','SUSPENDED')",
                 (alloc_id,),
             )
             return self._journal_result(db.execute('SELECT * FROM allocations WHERE id=?', (alloc_id,)).fetchone())
@@ -830,7 +903,7 @@ class CellStateStore:
                 (state, revision, evidence_digest, alloc_id),
             )
             db.execute(
-                'UPDATE cell_slots SET state=?, slot_epoch=slot_epoch+1 WHERE allocation_id=?',
+                'UPDATE cell_slots SET state=?, slot_epoch=slot_epoch+1, s2_since_ms=NULL WHERE allocation_id=?',
                 (state, alloc_id),
             )
             return self._journal_result(db.execute('SELECT * FROM allocations WHERE id=?', (alloc_id,)).fetchone())
@@ -1197,6 +1270,7 @@ class CellStateStore:
             self._next_catalog_revision(db)
             jrev = self._next_journal_revision(db)
 
+            now_ms = int(time.time() * 1000)
             effective_runtime = runtime_digest or slot_row['runtime_digest']
             db.execute(
                 """
@@ -1210,10 +1284,12 @@ class CellStateStore:
                        request_hash=?,
                        descriptor_json=?,
                        runtime_digest=?,
-                       claiming_since_ms=NULL
+                       claiming_since_ms=NULL,
+                       last_active_ms=?,
+                       s2_since_ms=NULL
                  WHERE slot=? AND slot_epoch=?
                 """,
-                (target_ns, request_hash, encoded_desc, effective_runtime, slot, expected_epoch),
+                (target_ns, request_hash, encoded_desc, effective_runtime, now_ms, slot, expected_epoch),
             )
             db.execute(
                 """
@@ -1230,6 +1306,7 @@ class CellStateStore:
             return dict(descriptor, state='PREPARED'), jrecord
 
     def prov_mark_claimed(self, prov_id: str, allocation_id: str):
+        now_ms = int(time.time() * 1000)
         with self.write_tx() as db:
             db.execute(
                 """
@@ -1239,10 +1316,12 @@ class CellStateStore:
                        prov_id=NULL,
                        prov_incarnation=NULL,
                        allocation_id=?,
-                       claiming_since_ms=NULL
+                       claiming_since_ms=NULL,
+                       last_active_ms=?,
+                       s2_since_ms=NULL
                  WHERE prov_id=?
                 """,
-                (allocation_id, prov_id),
+                (allocation_id, now_ms, prov_id),
             )
 
     def prov_begin_recycle(self, prov_id: str, expected_state: str | None = None) -> bool:
@@ -1275,13 +1354,119 @@ class CellStateStore:
                        pid=NULL,
                        allocation_id=NULL,
                        request_hash=NULL,
-                       descriptor_json=NULL,
-                       created_at_ms=NULL,
-                       claiming_since_ms=NULL
-                 WHERE prov_id=? AND state<>'ACTIVE'
+                        descriptor_json=NULL,
+                        created_at_ms=NULL,
+                        claiming_since_ms=NULL,
+                        last_active_ms=NULL,
+                        s2_since_ms=NULL
+                  WHERE prov_id=? AND state NOT IN ('ACTIVE','RESIDENT_IDLE')
+                 """,
+                 (prov_id,),
+             )
+
+    # ------------------------- S1 <-> S2 Warm-Idle & Tier Accounting API (P0.4)
+    def slot_state(self, allocation_id: str) -> str | None:
+        with self.read_tx() as db:
+            row = db.execute(
+                'SELECT state FROM cell_slots WHERE allocation_id=?',
+                (allocation_id,),
+            ).fetchone()
+            return str(row['state']) if row is not None else None
+
+    def slot_transition_s2(self, allocation_id: str, now_ms: int) -> bool:
+        """Atomically transition an `ACTIVE` (S1) slot into `RESIDENT_IDLE` (S2)."""
+        with self.write_tx() as db:
+            return db.execute(
+                """
+                UPDATE cell_slots
+                   SET state='RESIDENT_IDLE',
+                       s2_since_ms=?,
+                       slot_epoch=slot_epoch+1
+                 WHERE allocation_id=? AND state='ACTIVE'
                 """,
-                (prov_id,),
-            )
+                (int(now_ms), allocation_id),
+            ).rowcount > 0
+
+    def slot_promote_s1(self, allocation_id: str, now_ms: int) -> bool:
+        """Atomically promote a `RESIDENT_IDLE` (S2) slot back to `ACTIVE` (S1)."""
+        with self.write_tx() as db:
+            return db.execute(
+                """
+                UPDATE cell_slots
+                   SET state='ACTIVE',
+                       last_active_ms=?,
+                       s2_since_ms=NULL,
+                       slot_epoch=slot_epoch+1
+                 WHERE allocation_id=? AND state='RESIDENT_IDLE'
+                """,
+                (int(now_ms), allocation_id),
+            ).rowcount > 0
+
+    def slot_touch_active(self, allocation_id: str, now_ms: int, force: bool = False) -> bool:
+        """Refresh `last_active_ms` on an `ACTIVE` slot (rate-limited to >=1s unless forced)."""
+        ts = int(now_ms)
+        with self.write_tx() as db:
+            if force:
+                return db.execute(
+                    "UPDATE cell_slots SET last_active_ms=? WHERE allocation_id=? AND state='ACTIVE'",
+                    (ts, allocation_id),
+                ).rowcount > 0
+            return db.execute(
+                """
+                UPDATE cell_slots
+                   SET last_active_ms=?
+                 WHERE allocation_id=? AND state='ACTIVE'
+                   AND (last_active_ms IS NULL OR ? - last_active_ms >= 1000)
+                """,
+                (ts, allocation_id, ts),
+            ).rowcount > 0
+
+    def resident_slot_rows(self) -> list[dict]:
+        """Return all resident tenant slots (`ACTIVE` S1 and `RESIDENT_IDLE` S2)."""
+        with self.read_tx() as db:
+            rows = db.execute(
+                """
+                SELECT slot, state, slot_epoch, allocation_id, descriptor_json,
+                       last_active_ms, s2_since_ms
+                  FROM cell_slots
+                 WHERE state IN ('ACTIVE', 'RESIDENT_IDLE')
+                 ORDER BY COALESCE(s2_since_ms, last_active_ms, 0) ASC, slot ASC
+                """
+            ).fetchall()
+            return [
+                dict(
+                    slot=int(r['slot']),
+                    state=str(r['state']),
+                    slot_epoch=int(r['slot_epoch']),
+                    allocation_id=r['allocation_id'],
+                    descriptor_json=r['descriptor_json'],
+                    last_active_ms=r['last_active_ms'],
+                    s2_since_ms=r['s2_since_ms'],
+                )
+                for r in rows
+            ]
+
+    def tier_state_counts(self) -> dict[str, int]:
+        """Return canonical S1/S2/S3 endpoint counts from `cell_slots`."""
+        counts = {
+            's1_active_count': 0,
+            's2_resident_idle_count': 0,
+            's3_hibernated_count': 0,
+        }
+        mapping = {
+            'ACTIVE': 's1_active_count',
+            'RESIDENT_IDLE': 's2_resident_idle_count',
+            'HIBERNATED': 's3_hibernated_count',
+        }
+        with self.read_tx() as db:
+            for state, cnt in db.execute(
+                "SELECT state, COUNT(*) FROM cell_slots "
+                "WHERE state IN ('ACTIVE','RESIDENT_IDLE','HIBERNATED') GROUP BY state"
+            ).fetchall():
+                key = mapping.get(state)
+                if key:
+                    counts[key] = int(cnt)
+        return counts
 
     def prov_non_released_rows(self) -> list[dict]:
         with self.read_tx() as db:

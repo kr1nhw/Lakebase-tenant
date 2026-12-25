@@ -11,6 +11,8 @@ UID: PostgreSQL permits a superuser process to connect over a `0700` socket
 directory owned by another UID, and the endpoint's own control is the socket
 path plus the PG role in the connection string, not the OS user.
 """
+import ctypes
+import ctypes.util
 import json
 import os
 import threading
@@ -30,14 +32,163 @@ class ReadinessError(RuntimeError):
         super().__init__(code)
 
 
+_CTYPES_LIBPQ_CACHE = None
+_CTYPES_LIBPQ_PROBED = False
+_LIBPQ_CANDIDATES = (
+    '/usr/local/v17/lib/libpq.so.5',
+    '/usr/local/pgsql/lib/libpq.so.5',
+    '/usr/lib64/libpq.so.5',
+    '/usr/lib/x86_64-linux-gnu/libpq.so.5',
+    '/usr/lib/aarch64-linux-gnu/libpq.so.5',
+)
+
+
+class _CtypesLibpqModule:
+    """Zero-dependency ctypes DB-API shim over `libpq.so.5` when psycopg/psycopg2 is absent."""
+
+    __name__ = 'ctypes_libpq'
+
+    def __init__(self, lib):
+        self._lib = lib
+
+    def connect(self, host, port=55433, user='cloud_admin', dbname='postgres', connect_timeout=2, **_kw):
+        lib = self._lib
+        keys = [b'host', b'port', b'user', b'dbname', b'connect_timeout', None]
+        vals = [
+            str(host).encode('utf-8'),
+            str(port).encode('utf-8'),
+            str(user).encode('utf-8'),
+            str(dbname).encode('utf-8'),
+            str(connect_timeout).encode('utf-8'),
+            None,
+        ]
+        arr_t = ctypes.c_char_p * len(keys)
+        conn = lib.PQconnectdbParams(arr_t(*keys), arr_t(*vals), 0)
+        if not conn or lib.PQstatus(conn) != 0:
+            if conn:
+                lib.PQfinish(conn)
+            raise ReadinessError('PG_NOT_READY')
+        return _CtypesLibpqConnection(lib, conn)
+
+
+class _CtypesLibpqConnection:
+    def __init__(self, lib, conn):
+        self._lib = lib
+        self._conn = conn
+
+    @property
+    def closed(self):
+        if not self._conn:
+            return 1
+        return 0 if self._lib.PQstatus(self._conn) == 0 else 1
+
+    def set_session(self, autocommit=True):
+        return None
+
+    def cursor(self):
+        if self.closed:
+            raise ReadinessError('PG_NOT_READY')
+        return _CtypesLibpqCursor(self._lib, self._conn)
+
+    def close(self):
+        conn, self._conn = self._conn, None
+        if conn:
+            self._lib.PQfinish(conn)
+
+
+class _CtypesLibpqCursor:
+    def __init__(self, lib, conn):
+        self._lib = lib
+        self._conn = conn
+        self._rows = []
+        self._idx = 0
+
+    def execute(self, sql):
+        if not self._conn:
+            raise ReadinessError('PG_NOT_READY')
+        res = self._lib.PQexec(self._conn, sql.encode('utf-8'))
+        if not res:
+            raise ReadinessError('PG_NOT_READY')
+        try:
+            status = self._lib.PQresultStatus(res)
+            if status not in (1, 2):  # PGRES_COMMAND_OK, PGRES_TUPLES_OK
+                raise ReadinessError('PG_NOT_READY')
+            rows = []
+            if status == 2:
+                ntuples = self._lib.PQntuples(res)
+                nfields = self._lib.PQnfields(res)
+                for r in range(ntuples):
+                    row = []
+                    for c in range(nfields):
+                        if self._lib.PQgetisnull(res, r, c):
+                            row.append(None)
+                        else:
+                            raw = self._lib.PQgetvalue(res, r, c)
+                            row.append(raw.decode('utf-8', 'replace') if raw is not None else None)
+                    rows.append(tuple(row))
+            self._rows = rows
+            self._idx = 0
+        finally:
+            self._lib.PQclear(res)
+
+    def fetchone(self):
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def close(self):
+        self._rows = []
+
+
+def _load_ctypes_libpq():
+    global _CTYPES_LIBPQ_CACHE, _CTYPES_LIBPQ_PROBED
+    if _CTYPES_LIBPQ_PROBED:
+        return _CTYPES_LIBPQ_CACHE
+    _CTYPES_LIBPQ_PROBED = True
+    candidates = list(_LIBPQ_CANDIDATES)
+    found = ctypes.util.find_library('pq')
+    if found and found not in candidates:
+        candidates.append(found)
+    for candidate in candidates:
+        try:
+            lib = ctypes.CDLL(candidate)
+            lib.PQconnectdbParams.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p), ctypes.c_int]
+            lib.PQconnectdbParams.restype = ctypes.c_void_p
+            lib.PQstatus.argtypes = [ctypes.c_void_p]
+            lib.PQstatus.restype = ctypes.c_int
+            lib.PQfinish.argtypes = [ctypes.c_void_p]
+            lib.PQfinish.restype = None
+            lib.PQexec.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            lib.PQexec.restype = ctypes.c_void_p
+            lib.PQresultStatus.argtypes = [ctypes.c_void_p]
+            lib.PQresultStatus.restype = ctypes.c_int
+            lib.PQntuples.argtypes = [ctypes.c_void_p]
+            lib.PQntuples.restype = ctypes.c_int
+            lib.PQnfields.argtypes = [ctypes.c_void_p]
+            lib.PQnfields.restype = ctypes.c_int
+            lib.PQgetisnull.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.PQgetisnull.restype = ctypes.c_int
+            lib.PQgetvalue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.PQgetvalue.restype = ctypes.c_char_p
+            lib.PQclear.argtypes = [ctypes.c_void_p]
+            lib.PQclear.restype = None
+            _CTYPES_LIBPQ_CACHE = _CtypesLibpqModule(lib)
+            return _CTYPES_LIBPQ_CACHE
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
 def driver_module():
-    """Return an available libpq binding, or None when only psql is installed."""
+    """Return an available libpq binding (psycopg, psycopg2, or ctypes libpq.so.5), or None."""
     for name in ('psycopg', 'psycopg2'):
         try:
             return __import__(name)
         except ImportError:
             continue
-    return None
+    return _load_ctypes_libpq()
 
 
 def available():

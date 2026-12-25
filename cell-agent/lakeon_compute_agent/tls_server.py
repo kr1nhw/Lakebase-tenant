@@ -299,8 +299,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if requested is not None and requested!=[getattr(self.server.protocol,'session_id',None)]:
                     raise ProtocolError('AGENT_SESSION_CHANGED')
             self.server.peer_policy.check(der,certificate)
-            match=re.fullmatch(r'/v1/allocations/([A-Za-z0-9_.:-]{1,128})(/stop|/ready|/prepare|/prepared|/cancel-unprepared|/start-fast)?',self.path)
-            endpoint=re.fullmatch(r'/v1/endpoints/([A-Za-z0-9_.:-]{1,128})/(hibernate|reconfigure)',self.path)
+            match=re.fullmatch(r'/v1/allocations/([A-Za-z0-9_.:-]{1,128})(/stop|/ready|/prepare|/prepared|/cancel-unprepared|/start-fast|/resume-fast)?',self.path)
+            endpoint=re.fullmatch(r'/v1/endpoints/([A-Za-z0-9_.:-]{1,128})/(hibernate|reconfigure|park-s2|unpark-s2)',self.path)
             if self.command=='GET':
                 self._finish_ingress()
                 peer_check()
@@ -363,12 +363,18 @@ class _Handler(BaseHTTPRequestHandler):
                     value=self.server.protocol.hibernate(endpoint[1],body,peer_check)
                 elif endpoint and endpoint[2]=='reconfigure':
                     value=self.server.protocol.reconfigure(endpoint[1],body,peer_check)
+                elif endpoint and endpoint[2]=='park-s2':
+                    value=self.server.protocol.park_s2(endpoint[1],body,peer_check)
+                elif endpoint and endpoint[2]=='unpark-s2':
+                    value=self.server.protocol.unpark_s2(endpoint[1],body,peer_check)
                 elif match[2]=='/cancel-unprepared':
                     value=self.server.protocol.cancel_unprepared(match[1],body,peer_check)
                 elif match[2]=='/prepare':
                     value=self.server.protocol.prepare(match[1],body,peer_check)
                 elif match[2]=='/start-fast':
                     value=self.server.protocol.start_fast(match[1],body,peer_check)
+                elif match[2]=='/resume-fast':
+                    value=self.server.protocol.resume_fast(match[1],body,peer_check)
                 elif match[2]=='/prepared':raise ProtocolError('ENDPOINT_NOT_FOUND',404)
                 else:
                     action='START' if self.command=='PUT' else ('READY' if match[2]=='/ready' else 'STOP')

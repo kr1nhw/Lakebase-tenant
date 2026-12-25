@@ -70,6 +70,7 @@ def sample_endpoint(path):
     current = _single(path / 'memory.current')
     return dict(
         resident=events.get('populated') == 1,
+        cpu_weight=_single(path / 'cpu.weight'),
         cpu_usage_usec=cpu.get('usage_usec', 0),
         cpu_user_usec=cpu.get('user_usec', 0),
         cpu_system_usec=cpu.get('system_usec', 0),
@@ -77,6 +78,7 @@ def sample_endpoint(path):
         cpu_nr_throttled=cpu.get('nr_throttled', 0),
         cpu_throttled_usec=cpu.get('throttled_usec', 0),
         memory_current_bytes=current or 0,
+        memory_low_bytes=_single(path / 'memory.low'),
         memory_anon_bytes=memory.get('anon', 0),
         memory_file_bytes=memory.get('file', 0),
         memory_shmem_bytes=memory.get('shmem', 0),
@@ -100,12 +102,14 @@ def throttled_ratio(sample):
 class Sampler:
     """Background scrape loop over the cell slice."""
 
-    def __init__(self, root=CGROUP_ROOT, interval=DEFAULT_INTERVAL, endpoint_queries=None, provisional_metrics_path=None):
+    def __init__(self, root=CGROUP_ROOT, interval=DEFAULT_INTERVAL, endpoint_queries=None,
+                 provisional_metrics_path=None, tier_metrics_provider=None):
         if type(interval) not in (int, float) or not MINIMUM_INTERVAL <= interval <= MAXIMUM_INTERVAL:
             raise ValueError('Bounded sampling interval required')
         self.slice_path = Path(root) / CELL_SLICE
         self.interval = float(interval)
         self.endpoint_queries = endpoint_queries
+        self.tier_metrics_provider = tier_metrics_provider
         self.provisional_metrics_path = Path(provisional_metrics_path) if provisional_metrics_path else Path('/var/lib/lakebase-cell/data/state/provisional_metrics.json')
         self._snapshot = dict(observed_at_ms=0, endpoints={}, cell={})
         self._lock = threading.Lock()
@@ -151,6 +155,11 @@ class Sampler:
             try:
                 observed['provisional'] = json.loads(self.provisional_metrics_path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
+                pass
+        if callable(self.tier_metrics_provider):
+            try:
+                observed['tiers'] = self.tier_metrics_provider()
+            except Exception:
                 pass
         with self._lock:
             self._snapshot = observed
@@ -236,6 +245,18 @@ def exposition(snapshot):
         evictions = prov.get('evictions_by_reason') or {}
         emit('cell_provisional_evictions_total', 'Provisional pool evictions by reason.', 'counter',
              [({'reason': k}, int(v)) for k, v in sorted(evictions.items())])
+    tiers = snapshot.get('tiers')
+    if isinstance(tiers, dict):
+        emit('cell_tier_endpoints', 'Endpoints by canonical S1-S3 cell lifecycle tier.', 'gauge', [
+            ({'tier': 's1_active'}, int(tiers.get('s1_active_count', 0))),
+            ({'tier': 's2_resident_idle'}, int(tiers.get('s2_resident_idle_count', 0))),
+            ({'tier': 's3_hibernated'}, int(tiers.get('s3_hibernated_count', 0))),
+        ])
+        emit('cell_s2_transitions_total', 'Autonomous Option B S1<->S2 and S2->S3 LRU transitions.', 'counter', [
+            ({'kind': 'demote_s1_to_s2'}, int(tiers.get('demotions_total', 0))),
+            ({'kind': 'promote_s2_to_s1'}, int(tiers.get('promotions_total', 0))),
+            ({'kind': 'evict_s2_to_s3'}, int(tiers.get('lru_evictions_total', 0))),
+        ])
     body = '\n'.join(lines) + '\n'
     return body[:MAXIMUM_BODY]
 

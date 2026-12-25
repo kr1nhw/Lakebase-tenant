@@ -297,11 +297,15 @@ class NativeProtocol(AgentProtocol):
         self.endpoint_locks=[threading.RLock() for _ in range(LOCK_STRIPES)]
         # A8: telemetry is sampled by its own loop so a slow read can never sit
         # in front of a lifecycle decision.
+        self.s2_lifecycle=None
         self.sampler=None
         if self.driver_name=='cgroup':
             from .cell_sampler import Sampler
-            self.sampler=Sampler(root=manifest.get('cgroup_root','/sys/fs/cgroup'),
-                                 interval=float(manifest.get('sample_interval_seconds',1.0))).start()
+            self.sampler=Sampler(
+                root=manifest.get('cgroup_root','/sys/fs/cgroup'),
+                interval=float(manifest.get('sample_interval_seconds',1.0)),
+                tier_metrics_provider=self._tier_metrics_snapshot,
+            ).start()
         self.clock_probe=(MontonicClockProbe(manifest.get('clock_trusted'))
                           if self.driver_name=='cgroup' else clock_healthy)
         gate=CommandGate(journal.host,lambda:int(time.time()*1000),self.clock_probe,
@@ -321,6 +325,18 @@ class NativeProtocol(AgentProtocol):
         if self.driver_name=='cgroup' and isinstance(manifest.get('provisional_pool'),dict):
             from .provisional_pool import ProvisionalPoolManager
             self.provisional_pool=ProvisionalPoolManager(self)
+        if self.driver_name=='cgroup' and self.state_store is not None:
+            from .s2_lifecycle import S2LifecycleManager
+            self.s2_lifecycle=S2LifecycleManager(self)
+
+    def _tier_metrics_snapshot(self):
+        s2_mgr = getattr(self, 's2_lifecycle', None)
+        if s2_mgr is not None:
+            return s2_mgr.summary()
+        store = getattr(self, 'state_store', None)
+        if store is not None:
+            return store.tier_state_counts()
+        return {}
 
     def trash_work_dir(self, path):
         return self.work_reaper.trash(path)
@@ -545,8 +561,35 @@ class NativeProtocol(AgentProtocol):
         return dict(host=asdict(self.journal.host),session_id=self.session_id,**self.inventory(use_cache=False))
 
     # ------------------------------------------------------- cell-only RPCs
+    def hibernate_internal_locked(self, allocation_id):
+        """Stop postmaster and park in S3 (`HIBERNATED`), preserving local PGDATA/LFC and net_key.
+
+        Caller MUST already hold `self.endpoint_lock(allocation_id)` (and `self.membership_lock`
+        when running without unified `state_store`).
+        """
+        record=self.journal.inspect(allocation_id)
+        if record is None: raise ProtocolError('ALLOCATION_NOT_OBSERVED',404)
+        if record['state']=='HIBERNATED': return record
+        if record['state']!='STARTING': raise ProtocolError('ALLOCATION_NOT_STARTING')
+        identity=ComputeIdentity(**record['identity'])
+        descriptor=self.catalog.get(allocation_id)
+        unit=self.unit(descriptor)
+        if unit.identity!=identity: raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
+        from .systemd_driver import DriverError as _DriverError
+        try:
+            proof=self.driver.driver.stop(unit)
+        except _DriverError:
+            raise ProtocolError('HIBERNATE_FAILED',409) from None
+        work_dir=Path(unit.working_directory)
+        for stale in (*(work_dir/'socket').glob('.s.PGSQL.*'), work_dir/'pgdata'/'postmaster.pid'):
+            try:
+                if stale.exists() and not stale.is_symlink(): stale.unlink()
+            except OSError: pass
+        self._invalidate_inventory_cache()
+        return self.journal.park(identity,proof['evidence_digest'],'HIBERNATED')
+
     def hibernate(self,allocation_id,body,peer_check):
-        """POST /v1/endpoints/{id}/hibernate: stop the postmaster, keep the disk."""
+        """POST /v1/endpoints/{id}/hibernate: stop the postmaster (S3), keep the local disk."""
         lock_ctx = _NullLock() if getattr(self, 'state_store', None) is not None else self.membership_lock
         with self.endpoint_lock(allocation_id), lock_ctx:
             peer_check()
@@ -564,26 +607,85 @@ class NativeProtocol(AgentProtocol):
             now=self.gate.now_ms()
             if type(now) is not int or issued>now+5000 or expires<=now:
                 raise ProtocolError('COMMAND_EXPIRED_OR_FUTURE')
-            record=self.journal.inspect(allocation_id)
-            if record is None: raise ProtocolError('ALLOCATION_NOT_OBSERVED',404)
-            if record['state']=='HIBERNATED': return record
-            if record['state']!='STARTING': raise ProtocolError('ALLOCATION_NOT_STARTING')
-            identity=ComputeIdentity(**record['identity'])
-            descriptor=self.catalog.get(allocation_id)
-            unit=self.unit(descriptor)
-            if unit.identity!=identity: raise ProtocolError('EXECUTION_CATALOG_MISMATCH')
-            from .systemd_driver import DriverError as _DriverError
-            try:
-                proof=self.driver.driver.stop(unit)
-            except _DriverError as error:
-                raise ProtocolError('HIBERNATE_FAILED',409) from None
-            work_dir=Path(unit.working_directory)
-            for stale in (*(work_dir/'socket').glob('.s.PGSQL.*'), work_dir/'pgdata'/'postmaster.pid'):
-                try:
-                    if stale.exists() and not stale.is_symlink(): stale.unlink()
-                except OSError: pass
-            self._invalidate_inventory_cache()
-            return self.journal.park(identity,proof['evidence_digest'],'HIBERNATED')
+            return self.hibernate_internal_locked(allocation_id)
+
+    def park_s2(self, allocation_id, body, peer_check):
+        """POST /v1/endpoints/{id}/park-s2: enter S2 (`RESIDENT_IDLE`: RAM warm, door open, cpu.weight=1, memory.low=0)."""
+        if self.driver_name != 'cgroup':
+            raise ProtocolError('CELL_DRIVER_UNSUPPORTED', 409)
+        store = getattr(self, 'state_store', None)
+        with self.endpoint_lock(allocation_id):
+            peer_check()
+            self._check_envelope(body)
+            record = self.journal.inspect(allocation_id)
+            if record is None:
+                raise ProtocolError('ALLOCATION_NOT_OBSERVED', 404)
+            if record['state'] != 'STARTING':
+                raise ProtocolError('ALLOCATION_NOT_STARTING', 409)
+            descriptor = self.catalog.get(allocation_id)
+            unit = self.unit(descriptor)
+            if unit.identity != ComputeIdentity(**record['identity']):
+                raise ProtocolError('EXECUTION_CATALOG_MISMATCH', 409)
+            if not self.driver.driver.apply_s2_idle_limits(unit):
+                raise ProtocolError('ENDPOINT_NOT_RESIDENT', 409)
+            now_ms = self.gate.now_ms()
+            s2_mgr = getattr(self, 's2_lifecycle', None)
+            if store is not None:
+                prev_state = store.slot_state(allocation_id)
+                if prev_state == 'ACTIVE':
+                    store.slot_transition_s2(allocation_id, now_ms)
+                    if s2_mgr is not None:
+                        with s2_mgr._lock:
+                            s2_mgr.demotions_total += 1
+            if s2_mgr is not None:
+                s2_mgr.record_s2_entry(allocation_id, unit)
+            return dict(
+                api_version=1,
+                allocation_id=allocation_id,
+                tier='S2',
+                slot_state='RESIDENT_IDLE',
+                cpu_weight=1,
+                memory_low_bytes=0,
+            )
+
+    def unpark_s2(self, allocation_id, body, peer_check):
+        """POST /v1/endpoints/{id}/unpark-s2: restore S1 (`ACTIVE`: plan cpu.weight & memory.low)."""
+        if self.driver_name != 'cgroup':
+            raise ProtocolError('CELL_DRIVER_UNSUPPORTED', 409)
+        store = getattr(self, 'state_store', None)
+        with self.endpoint_lock(allocation_id):
+            peer_check()
+            self._check_envelope(body)
+            record = self.journal.inspect(allocation_id)
+            if record is None:
+                raise ProtocolError('ALLOCATION_NOT_OBSERVED', 404)
+            if record['state'] != 'STARTING':
+                raise ProtocolError('ALLOCATION_NOT_STARTING', 409)
+            descriptor = self.catalog.get(allocation_id)
+            unit = self.unit(descriptor)
+            if unit.identity != ComputeIdentity(**record['identity']):
+                raise ProtocolError('EXECUTION_CATALOG_MISMATCH', 409)
+            if not self.driver.driver.restore_s1_active_limits(unit):
+                raise ProtocolError('ENDPOINT_NOT_RESIDENT', 409)
+            now_ms = self.gate.now_ms()
+            if store is not None:
+                prev_state = store.slot_state(allocation_id)
+                if prev_state == 'RESIDENT_IDLE':
+                    store.slot_promote_s1(allocation_id, now_ms)
+                    s2_mgr = getattr(self, 's2_lifecycle', None)
+                    if s2_mgr is not None:
+                        with s2_mgr._lock:
+                            s2_mgr.promotions_total += 1
+                else:
+                    store.slot_touch_active(allocation_id, now_ms, force=True)
+            return dict(
+                api_version=1,
+                allocation_id=allocation_id,
+                tier='S1',
+                slot_state='ACTIVE',
+                cpu_weight=unit.limits.cpu_weight,
+                memory_low_bytes=unit.limits.memory_min_bytes,
+            )
 
     def reconfigure(self,allocation_id,body,peer_check):
         """POST /v1/endpoints/{id}/reconfigure: apply an allowed SIGHUP parameter."""
@@ -670,30 +772,38 @@ class NativeProtocol(AgentProtocol):
 
     def cell_resources(self):
         """GET /v1/cell/resources: the answer to `kubectl exec isComputeInUse`."""
-        if getattr(self, 'state_store', None) is not None:
+        store = getattr(self, 'state_store', None)
+        if store is not None:
             cat_live=self.catalog.live_descriptors()
         else:
             with self.membership_lock:
                 cat_live=self.catalog.live_descriptors()
+        tier_map = {'ACTIVE': 'S1', 'RESIDENT_IDLE': 'S2', 'HIBERNATED': 'S3', 'SUSPENDED': 'S4'}
         endpoints=[]
         for row in cat_live['allocations']:
-            descriptor=cat_live['descriptors'][row['identity']['allocation_id']]
+            alloc_id=row['identity']['allocation_id']
+            descriptor=cat_live['descriptors'][alloc_id]
             unit=self.unit(descriptor)
-            entry=dict(endpoint=row['identity']['allocation_id'],slot=descriptor['slot'],
-                       state=row['state'],pg_port=descriptor['pg_port'])
+            slot_state=store.slot_state(alloc_id) if store is not None else None
+            entry=dict(endpoint=alloc_id,slot=descriptor['slot'],
+                       state=row['state'],slot_state=slot_state,
+                       tier=tier_map.get(slot_state or ''),
+                       pg_port=descriptor['pg_port'])
             try:
                 entry['observed']=self.driver.driver.resources(unit)
             except Exception:
                 entry['observed']=dict(resident=False)
             endpoints.append(entry)
+        tiers = self._tier_metrics_snapshot()
         if self.sampler is not None:
             snapshot=self.sampler.snapshot()
             for entry in endpoints:
                 sample=snapshot['endpoints'].get(entry['endpoint'])
                 if sample: entry['sample']=sample
-            return dict(api_version=1,observed_at_ms=snapshot['observed_at_ms'],cell=snapshot['cell'],endpoints=endpoints)
+            return dict(api_version=1,observed_at_ms=snapshot['observed_at_ms'],
+                        cell=snapshot['cell'],tiers=tiers,endpoints=endpoints)
         return dict(api_version=1,observed_at_ms=int(time.time()*1000),
-                    cell=dict(endpoints=len(endpoints)),endpoints=endpoints)
+                    cell=dict(endpoints=len(endpoints)),tiers=tiers,endpoints=endpoints)
     def launch(self,descriptor):
         allocation=descriptor['allocation']
         identity=ComputeIdentity(**allocation['identity'])
@@ -1057,6 +1167,16 @@ class NativeProtocol(AgentProtocol):
                     endpoints_preserved=len(self.resident_endpoints()))
 
     def _exec_self(self):
+        if getattr(self, 's2_lifecycle', None) is not None:
+            try:
+                self.s2_lifecycle.stop()
+            except Exception:
+                pass
+        if getattr(self, 'sampler', None) is not None:
+            try:
+                self.sampler.stop()
+            except Exception:
+                pass
         if self.provisional_pool is not None:
             try:
                 self.provisional_pool.stop()
@@ -1084,18 +1204,228 @@ class NativeProtocol(AgentProtocol):
                     n_active_queries=snapshot['cell'].get('n_active_queries'))
 
     def cell_status(self):
-        """GET /v1/cell/status: operator view of cell session, runtimes, and drain state."""
+        """GET /v1/cell/status: operator view of cell session, runtimes, tiers, and drain state."""
+        from .readiness import driver_module
         class_conns = DEFAULT_CLASS_CONNECTIONS.get(self.manifest.get('cell_class'), 64)
         max_conns = int(self.manifest.get('max_agent_connections', class_conns))
+        rmod = driver_module()
+        default_transport = (
+            'psql' if self.manifest.get('readiness_transport') == 'psql' or rmod is None
+            else 'libpq:' + (getattr(rmod, '__name__', '') or 'unknown')
+        )
         result=dict(api_version=1,host=asdict(self.journal.host),session_id=self.session_id,
                     driver=self.driver_name,pg_launch=self.pg_launch,draining=self.draining,
+                    readiness_transport=getattr(self,'readiness_transport',None) or default_transport,
                     max_agent_connections=max_conns,
                     trash_pending=self.work_reaper.pending_count(),
                     runtimes=sorted((self.manifest.get('runtimes') or {}).keys()),
                     resident_count=len(self.resident_endpoints()))
+        tiers=self._tier_metrics_snapshot()
+        if tiers:
+            result['tiers']=tiers
         if self.provisional_pool is not None:
             result['provisional']=self.provisional_pool.summary()
         return result
+
+    def resume_fast(self, allocation_id, body, peer_check):
+        """POST /v1/allocations/{id}/resume-fast: wake an S3 (`HIBERNATED`) local-disk endpoint in 1 RPC.
+
+        Reuses preserved local `PGDATA` + `LFC` (`file.cache`) and pre-provisioned `net_key`
+        without a Pageserver `basebackup`, enables `skip_pg_catalog_updates = true` on existing
+        `PGDATA` to avoid redundant catalog DDL contention, applies temporary 1cu startup boost
+        for fractional plans, and polls `READINESS_SQL` locally over the Unix-socket `libpq`
+        transport before returning verified PG readiness.
+        """
+        from .neon import verify_observation
+        from .protocol import AgentCommand
+        from .readiness import transport
+        if self.draining:
+            raise ProtocolError('CELL_DRAINING', 409)
+        try:
+            request = json.loads(body, object_pairs_hook=_object)
+            allowed_keys = {'api_version', 'command_id', 'issued_at_ms', 'expires_at_ms', 'allocation', 'timeout_ms'}
+            required_keys = {'api_version', 'command_id', 'issued_at_ms', 'expires_at_ms', 'allocation'}
+            if (not isinstance(request, dict) or not required_keys <= set(request) <= allowed_keys
+                    or type(request['api_version']) is not int or request['api_version'] != 1):
+                raise ValueError()
+            identifier(request['command_id'])
+            timeout_ms = int(request.get('timeout_ms', 15000))
+            if not 1000 <= timeout_ms <= 60000:
+                raise ValueError()
+            issued, expires = request['issued_at_ms'], request['expires_at_ms']
+            if any(type(v) is not int for v in (issued, expires)) or not 0 < expires - issued <= 60000:
+                raise ValueError()
+            raw = request['allocation']
+            if not isinstance(raw, dict) or 'spec_digest' in raw:
+                raise ValueError()
+            req_ident = ComputeIdentity(**raw['identity'])
+            if req_ident.allocation_id != allocation_id:
+                raise ValueError()
+            # Validate allocation field shapes via AllocationSpec constructor.
+            _ = AllocationSpec(identity=req_ident, spec_digest='0' * 64,
+                               **{k: v for k, v in raw.items() if k != 'identity'})
+        except (ValueError, KeyError, TypeError):
+            raise ProtocolError('INVALID_RESUME_FAST', 400) from None
+
+        with self.endpoint_lock(allocation_id):
+            peer_check()
+            descriptor = self.catalog.get(allocation_id)
+            if descriptor['state'] != 'PREPARED':
+                raise ProtocolError('ALLOCATION_PREPARATION_INCOMPLETE', 409)
+            saved_alloc = {k: v for k, v in descriptor['allocation'].items() if k != 'spec_digest'}
+            if saved_alloc != raw:
+                raise ProtocolError('EXECUTION_CATALOG_MISMATCH', 409)
+            full_allocation = AllocationSpec(
+                identity=req_ident,
+                spec_digest=descriptor['execution_ref'],
+                **{k: v for k, v in raw.items() if k != 'identity'},
+            )
+            command = AgentCommand(
+                request['command_id'], 'START', descriptor['execution_ref'],
+                issued, expires, full_allocation,
+            )
+
+            def authorize():
+                peer_check()
+                self.gate.check(command)
+                if not self.pressure_safe():
+                    raise ProtocolError('HOST_PRESSURE_UNSAFE', 409)
+
+            authorize()
+            existing = self.journal.inspect(allocation_id)
+            if existing is None:
+                raise ProtocolError('ALLOCATION_NOT_OBSERVED', 404)
+            if existing['state'] in ('REVOKED', 'STOPPED'):
+                raise ProtocolError('ALLOCATION_REVOKED', 409)
+            if existing['state'] not in ('HIBERNATED', 'STARTING'):
+                raise ProtocolError('ALLOCATION_NOT_HIBERNATED', 409)
+
+            launch = self.launch(descriptor)
+            target_unit = launch.unit_spec()
+            if target_unit.identity != req_ident or execution_digest(target_unit) != full_allocation.spec_digest:
+                raise ProtocolError('EXECUTION_CATALOG_MISMATCH', 409)
+
+            t_start = time.monotonic()
+            deadline = t_start + (timeout_ms / 1000.0)
+
+            # Ensure preserved local PGDATA skips redundant compute_ctl catalog DDL (~206 ms saving).
+            skip_catalog_applied = False
+            if self.pg_launch == 'compute_ctl':
+                pgdata_dir = Path(launch.work_directory) / 'pgdata'
+                cfg_path = Path(launch.config_path)
+                if (pgdata_dir / 'PG_VERSION').is_file() and cfg_path.is_file():
+                    try:
+                        cfg_obj = json.loads(cfg_path.read_text())
+                        if isinstance(cfg_obj.get('spec'), dict):
+                            if not cfg_obj['spec'].get('skip_pg_catalog_updates'):
+                                cfg_obj['spec']['skip_pg_catalog_updates'] = True
+                                atomic_private_json(cfg_path, cfg_obj, launch.uid, sync_dir=False)
+                            skip_catalog_applied = True
+                    except (OSError, ValueError):
+                        pass
+
+            self.sandbox.ensure_namespace(
+                target_unit.identity, descriptor['slot'], descriptor['pg_port'],
+                net_key=descriptor.get('net_key'),
+            )
+            if self.driver.driver.inspect(target_unit) is None:
+                work_dir = Path(target_unit.working_directory)
+                for stale in (*(work_dir / 'socket').glob('.s.PGSQL.*'), work_dir / 'pgdata' / 'postmaster.pid'):
+                    try:
+                        if stale.exists() and not stale.is_symlink():
+                            stale.unlink()
+                    except OSError:
+                        pass
+
+            record = self.journal.claim(full_allocation, runtime_digest=descriptor.get('runtime_digest'))
+            self._invalidate_inventory_cache()
+
+            boost_limits = cell_limits('1', descriptor.get('max_connections', 64)) if self.driver_name == 'cgroup' else None
+            startup_boosted = (
+                self.driver_name == 'cgroup'
+                and boost_limits is not None
+                and not target_unit.limits.allowed_cpus
+                and (
+                    target_unit.limits.cpu_max_millis < boost_limits.cpu_max_millis
+                    or target_unit.limits.memory_high_bytes < boost_limits.memory_high_bytes
+                )
+            )
+            if startup_boosted:
+                startup_limits = ResourceLimits(
+                    cpu_max_millis=max(target_unit.limits.cpu_max_millis, boost_limits.cpu_max_millis),
+                    memory_high_bytes=max(target_unit.limits.memory_high_bytes, boost_limits.memory_high_bytes),
+                    memory_max_bytes=max(target_unit.limits.memory_max_bytes, boost_limits.memory_max_bytes),
+                    tasks_max=max(target_unit.limits.tasks_max, boost_limits.tasks_max),
+                    memory_min_bytes=max(target_unit.limits.memory_min_bytes, boost_limits.memory_min_bytes),
+                    allowed_cpus=target_unit.limits.allowed_cpus,
+                    cpu_weight=max(target_unit.limits.cpu_weight or 0, boost_limits.cpu_weight or 0) or None,
+                )
+                active_unit = replace(target_unit, limits=startup_limits)
+            else:
+                active_unit = target_unit
+
+            t_spawn0 = time.monotonic()
+            self.driver.driver.start(active_unit, authorize)
+            spawn_ms = round((time.monotonic() - t_spawn0) * 1000.0, 2)
+
+            t_ready0 = time.monotonic()
+            query, kind = transport(launch, READINESS_SQL, prefer=self.manifest.get('readiness_transport'))
+            self.readiness_transport = kind
+            # Tight 4-6ms cadence during the 0..250ms local-disk boot window avoids 30-40ms overshoot sleep.
+            poll_sleep = 0.004
+            probes = 0
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise NeonError('PG_READY_TIMEOUT')
+                    if self.driver.driver.inspect(active_unit) is None:
+                        raise NeonError('PG_PROCESS_CHANGED')
+                    probes += 1
+                    try:
+                        observation = query(READINESS_SQL, min(remaining, 2.0))
+                    except NeonError as error:
+                        if error.code != 'PG_NOT_READY':
+                            raise
+                        elapsed_ready = time.monotonic() - t_ready0
+                        cap = 0.006 if elapsed_ready < 0.25 else 0.030
+                        time.sleep(min(poll_sleep, max(0.0, deadline - time.monotonic())))
+                        poll_sleep = min(cap, poll_sleep * 1.35)
+                        continue
+                    verify_observation(observation, full_allocation, launch)
+                    break
+            finally:
+                if startup_boosted:
+                    try:
+                        self.driver.driver.update_limits_phase1(target_unit, target_unit.limits)
+                        self.driver.driver.update_limits_phase2(target_unit, target_unit.limits)
+                    except Exception:
+                        pass
+
+            ready_ms = round((time.monotonic() - t_ready0) * 1000.0, 2)
+            authorize()
+            resume_ms = int((time.monotonic() - t_start) * 1000)
+            return dict(
+                api_version=1,
+                fast_path=True,
+                source='s3_local_disk',
+                startup_boosted=startup_boosted,
+                skip_pg_catalog_updates=skip_catalog_applied,
+                resume_ms=resume_ms,
+                spawn_ms=spawn_ms,
+                ready_ms=ready_ms,
+                probes=probes,
+                readiness_transport=kind,
+                descriptor={k: v for k, v in descriptor.items() if k != 'audit_mount_version'},
+                observation=record,
+                pg=dict(
+                    tenant_id=full_allocation.neon_tenant_id,
+                    timeline_id=full_allocation.neon_timeline_id,
+                    mode=full_allocation.mode,
+                    pg_host=launch.routing_host or launch.listen_address,
+                    pg_port=launch.routing_port or launch.pg_port,
+                ),
+            )
 
     def start_fast(self,allocation_id,body,peer_check):
         """POST /v1/allocations/{id}/start-fast: bind a uniform provisional slot in one round trip.
@@ -1382,6 +1712,8 @@ def main(argv=None):
         if args.action=='check': return
         if protocol.provisional_pool is not None:
             protocol.provisional_pool.start()
+        if protocol.s2_lifecycle is not None:
+            protocol.s2_lifecycle.start()
         context=server_context(manifest['tls_cert'],manifest['tls_key'],manifest['tls_ca'])
         policy=PeerPolicy(lambda:set(trusted_json(manifest['peer_inventory'])['fingerprints']))
         class_conns=DEFAULT_CLASS_CONNECTIONS.get(manifest.get('cell_class'), 64)

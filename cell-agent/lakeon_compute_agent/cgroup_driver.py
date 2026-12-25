@@ -84,6 +84,48 @@ def _proc_tcp_listening(pid, pg_port, proc_root='/proc'):
     return False if opened else None
 
 
+_LOOPBACK_HEX = frozenset((
+    '0100007F',
+    '00000000000000000000000001000000',
+    '0000000000000000FFFF00000100007F',
+))
+
+
+def _proc_tcp_established_clients(pid, pg_port=55433, proc_root='/proc'):
+    """Count non-loopback `TCP_ESTABLISHED` (`01`) client sockets on `pg_port`.
+
+    Local `compute_ctl:compute_monitor` and `readiness.py` connect over the Unix domain
+    socket (`work/socket/.s.PGSQL.55433`), so only real external/proxy client connections
+    appear as non-loopback TCP `01` rows on `pg_port`. Returns None if procfs is absent.
+    """
+    target_hex = f'{int(pg_port):04X}'
+    opened = False
+    count = 0
+    base = Path(proc_root) / str(pid) / 'net'
+    for table in ('tcp', 'tcp6'):
+        try:
+            lines = (base / table).read_text().splitlines()
+        except OSError:
+            continue
+        opened = True
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != '01':
+                continue
+            local_addr = parts[1]
+            rem_addr = parts[2]
+            lcolon = local_addr.rfind(':')
+            rcolon = rem_addr.rfind(':')
+            if lcolon <= 0 or rcolon <= 0:
+                continue
+            if local_addr[lcolon + 1:].upper() != target_hex:
+                continue
+            if rem_addr[:rcolon].upper() in _LOOPBACK_HEX:
+                continue
+            count += 1
+    return count if opened else None
+
+
 def _read(path):
     try:
         return Path(path).read_text().strip()
@@ -400,7 +442,7 @@ class CgroupDriver:
                 self.prepare_cell()
             new_path = self._ensure_slot(new_spec)
             self._write_limits(new_spec, new_path)
-            self._check_limits(new_spec, new_path)
+            self._check_limits(new_spec, new_path, allow_s2_idle=False)
             pids = self._procs(old_path)
             if not pids:
                 raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
@@ -420,8 +462,56 @@ class CgroupDriver:
                 raise DriverError('PROCESS_OBSERVATION_INCOMPLETE')
             return receipt
 
-    def _check_limits(self, spec, path):
-        """Exact readback: a limit that is not yet in the kernel is not a limit."""
+    def apply_s2_idle_limits(self, spec):
+        """Transition a live endpoint cgroup into S2 (`RESIDENT_IDLE`: cpu.weight=1, memory.low=0)."""
+        with self._locked(spec):
+            path = self.slot_path(spec)
+            if not path.is_dir() or not self._populated(path):
+                return False
+            if (path / 'cpu.weight').exists():
+                _write(path / 'cpu.weight', '1')
+            _write(path / 'memory.low', '0')
+            self._check_limits(spec, path, allow_s2_idle=True)
+            if (path / 'cpu.weight').exists() and int(_read(path / 'cpu.weight')) != 1:
+                raise DriverError('RESOURCE_READBACK_MISMATCH')
+            if int(_read(path / 'memory.low')) != 0:
+                raise DriverError('RESOURCE_READBACK_MISMATCH')
+            return True
+
+    def restore_s1_active_limits(self, spec):
+        """Promote a live S2 endpoint cgroup back to S1 (`ACTIVE`: plan cpu.weight & memory.low)."""
+        with self._locked(spec):
+            path = self.slot_path(spec)
+            if not path.is_dir() or not self._populated(path):
+                return False
+            if spec.limits.cpu_weight is not None and (path / 'cpu.weight').exists():
+                _write(path / 'cpu.weight', str(spec.limits.cpu_weight))
+            _write(path / 'memory.low', str(_page_aligned(spec.limits.memory_min_bytes)))
+            self._check_limits(spec, path, allow_s2_idle=False)
+            return True
+
+    def established_pg_clients(self, spec, pg_port=55433):
+        """Non-blocking count of established external TCP client connections on `pg_port`."""
+        path = self.slot_path(spec)
+        if not path.is_dir():
+            return 0
+        try:
+            if not self._populated(path):
+                return 0
+            pid = self._main_pid(spec, path)
+        except DriverError:
+            return 0
+        cnt = _proc_tcp_established_clients(pid, pg_port)
+        return int(cnt) if cnt is not None else 0
+
+    def _check_limits(self, spec, path, allow_s2_idle=True):
+        """Exact readback: a limit that is not yet in the kernel is not a limit.
+
+        When `allow_s2_idle=True` (used by `_inspect`), accepts either the S1 active
+        `(spec.limits.cpu_weight, memory_min_bytes)` pair or the S2 warm-idle `(1, 0)` pair,
+        while strictly enforcing hard ceilings (`cpu.max`, `memory.max`, `memory.high`,
+        `memory.swap.max == 0`, `memory.oom.group == 1`, `pids.max`).
+        """
         try:
             quota, period = _read(path / 'cpu.max').split()
             if int(period) <= 0 or int(quota) * 1000 != spec.limits.cpu_max_millis * int(period):
@@ -431,13 +521,23 @@ class CgroupDriver:
             if spec.limits.allowed_cpus:
                 if parse_cpu_set(_read(path / 'cpuset.cpus.effective')) != frozenset(spec.limits.allowed_cpus):
                     raise ValueError('cpuset.cpus')
-            if spec.limits.cpu_weight is not None:
-                if int(_read(path / 'cpu.weight')) != spec.limits.cpu_weight:
-                    raise ValueError('cpu.weight')
+            expected_low = _page_aligned(spec.limits.memory_min_bytes)
+            actual_low = int(_read(path / 'memory.low'))
+            actual_weight = int(_read(path / 'cpu.weight')) if spec.limits.cpu_weight is not None else None
+            s1_match = (
+                (spec.limits.cpu_weight is None or actual_weight == spec.limits.cpu_weight)
+                and actual_low == expected_low
+            )
+            s2_match = (
+                allow_s2_idle
+                and (spec.limits.cpu_weight is None or actual_weight == 1)
+                and actual_low == 0
+            )
+            if not (s1_match or s2_match):
+                raise ValueError('cpu.weight/memory.low')
             wanted = {
                 'memory.max': _page_aligned(spec.limits.memory_max_bytes),
                 'memory.high': _page_aligned(spec.limits.memory_high_bytes),
-                'memory.low': _page_aligned(spec.limits.memory_min_bytes),
                 'memory.swap.max': 0,
                 'memory.oom.group': 1,
                 'pids.max': spec.limits.tasks_max,
@@ -600,7 +700,7 @@ class CgroupDriver:
                 self.prepare_cell()
             path = self._ensure_slot(spec)
             self._write_limits(spec, path)
-            self._check_limits(spec, path)
+            self._check_limits(spec, path, allow_s2_idle=False)
             # Observation/path checks can block: recheck lease/peer/deadline at dispatch.
             admission_check()
             self._dispatch(spec, path)
@@ -656,6 +756,7 @@ class CgroupDriver:
             if netns_fd >= 0:
                 os.close(netns_fd)
         deadline = time.monotonic() + 30
+        poll_interval = 0.002
         while time.monotonic() < deadline:
             code = child.poll()
             if code is not None:
@@ -667,7 +768,8 @@ class CgroupDriver:
                     return child.pid
                 except DriverError:
                     pass
-            time.sleep(0.02)
+            time.sleep(poll_interval)
+            poll_interval = min(0.020, poll_interval * 1.5)
         # Record what was actually observed: a launch that never becomes
         # visible is otherwise indistinguishable from one that crashed.
         try:
@@ -828,8 +930,10 @@ class CgroupDriver:
         return dict(
             slot=spec.identity.allocation_id,
             resident=self._populated(path),
+            cpu_weight=single('cpu.weight'),
             cpu_stat=numbers('cpu.stat'),
             memory_current_bytes=single('memory.current'),
+            memory_low_bytes=single('memory.low'),
             memory_peak_bytes=single('memory.peak'),
             memory_high_bytes=single('memory.high'),
             memory_max_bytes=single('memory.max'),

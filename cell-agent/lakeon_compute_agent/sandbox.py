@@ -126,10 +126,11 @@ class Sandbox:
 
     def ensure_namespace(self,identity,slot,port,net_key=None):
         """Rebuild this endpoint's network if the agent no longer sees it."""
-        ns,_,_,_,_=self.names(identity,slot,net_key=net_key)
+        ns,veth,_,_,_=self.names(identity,slot,net_key=net_key)
         path='/run/netns/'+ns
         if self.namespace_in_view(path):
-            return False
+            if not self._is_real_native_host() or os.path.exists('/sys/class/net/'+veth):
+                return False
         try:
             if os.path.exists(path):
                 os.unlink(path)
